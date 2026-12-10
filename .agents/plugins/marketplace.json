@@ -1,0 +1,32 @@
+{
+  "name": "auto-workflow-local",
+  "interface": {
+    "displayName": "Auto Workflow"
+  },
+  "plugins": [
+    {
+      "name": "auto-workflow",
+      "source": {
+        "source": "local",
+        "path": "./plugins/auto-workflow"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    },
+    {
+      "name": "auto-workflow-goals",
+      "source": {
+        "source": "local",
+        "path": "./plugins/auto-workflow-goals"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

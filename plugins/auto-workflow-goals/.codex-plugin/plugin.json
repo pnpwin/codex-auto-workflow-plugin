@@ -1,0 +1,10 @@
+{
+  "name": "auto-workflow-goals",
+  "version": "0.4.0",
+  "description": "Native TODO for multi-step work and automatic Goals for outcomes that need continuation.",
+  "license": "MIT",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Auto Workflow: Opt-in Automatic Goals"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "auto-workflow",
+  "version": "0.4.0",
+  "description": "Native TODO; proposes Goals without preauthorizing creation.",
+  "license": "MIT",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Auto Workflow: Plan and TODO"
+  }
+}
