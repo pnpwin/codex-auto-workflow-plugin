@@ -54,6 +54,15 @@ class LinterAdaptersTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(linters.LintError):
                 linters.validate({"linters": invalid})
 
+    def test_blocking_mypy_accepts_legacy_and_json_syntax_reports_only_for_checked_paths(self):
+        paths = {"/snapshot/a.py": "a.py"}
+        expected = ["a.py:1:9: [mypy] syntax Missing colon"]
+        record = '{"file":"/snapshot/a.py","line":1,"column":8,"severity":"error","code":"syntax","message":"Missing colon"}'
+        for text in ("/snapshot/a.py:1:9: error: Missing colon  [syntax]", record):
+            self.assertEqual(linters._read_findings("mypy", 2, text, "", paths), expected)
+            with self.assertRaises(linters.LintError):
+                linters._read_findings("mypy", 2, text, "", {})
+
     def test_identity_binds_executable_and_rejects_worktree_and_arbitrary_commands(self):
         binary = self.executable("flake8")
         config = {"linters": {"flake8": {"executable": binary}}}
@@ -198,7 +207,7 @@ class InstalledLintersTests(unittest.TestCase):
             self.assertTrue(any(item.startswith(f"{name}:1:1: [node] SyntaxError ") for item in findings), findings)
 
     def test_mypy_handles_blocking_syntax_and_paired_stubs(self):
-        findings = self.run_lint(["mypy"], {"bad.py": b"if (:\n"})
+        findings = self.run_lint(["mypy"], {"bad.py": b"if True\n    pass\n"})
         self.assertEqual(len(findings), 1, findings)
         self.assertTrue(findings[0].startswith("bad.py:1:"), findings)
         self.assertIn("[mypy] syntax", findings[0])

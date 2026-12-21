@@ -1,7 +1,7 @@
 {
   "name": "auto-workflow-checks",
-  "version": "0.1.2",
-  "description": "Optional post-edit diagnostics and staged Git and Arc lint checks for configured projects.",
+  "version": "0.3.0",
+  "description": "Installs missing lint tools privately on first use. Checks edits and staged Git and Arc content using project rules.",
   "license": "MIT",
   "hooks": "./hooks/hooks.json",
   "interface": {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -33,8 +34,105 @@ RUFF_SUFFIXES = {".py", ".pyi", ".pyw", ".ipynb"}
 DIAGNOSTIC_LIMIT = linters.DIAGNOSTIC_LIMIT
 MAX_SETTINGS_BYTES = 64 * 1024
 MAX_INPUT_BYTES = 16 * 1024 * 1024
+PILOT_RUFF = Path("tools/ruff-0.14.10/bin/ruff")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+
+
+def marker(path):
+    if os.path.lexists(path / ".git"):
+        return "git"
+    if os.path.lexists(path / ".arc") and (path / ".arcadia.root").is_file():
+        return "arc"
+    return None
+
+
+def boundary(cwd):
+    """Find the nearest VCS ancestor without enumerating directories or entering HOME."""
+    home = Path.home().resolve()
+    for path in (cwd, *cwd.parents):
+        if path in (home, path.parent):
+            break
+        if kind := marker(path):
+            return path, kind
+    return None, None
+
+
+_NPM_SCRIPTS = {
+    "pyright": "pyright/index.js",
+    "eslint": "eslint/bin/eslint.js",
+    "biome": "@biomejs/biome/bin/biome",
+}
+
+
+def _manager_tool(binary, target, tool):
+    """Allow a named linter only inside its standard Git-installed release."""
+    home = Path.home().resolve()
+    if tool in ("ruff", "flake8", "black", "isort", "mypy"):
+        manager = home / ".pyenv"
+        versions = manager / "versions"
+        version = r"[0-9]+\.[0-9]+\.[0-9]+t?"
+    elif tool == "node" or tool in _NPM_SCRIPTS:
+        manager = home / ".nvm"
+        versions = manager / "versions/node"
+        version = r"v[0-9]+\.[0-9]+\.[0-9]+"
+    else:
+        return False
+    if not binary.is_relative_to(versions):
+        return False
+    parts = binary.relative_to(versions).parts
+    if not parts or not re.fullmatch(version, parts[0]):
+        return False
+    release = versions / parts[0]
+    entry = release / "bin" / tool
+    if binary != entry or target != entry:
+        if tool not in _NPM_SCRIPTS:
+            return False
+        # A global npm launcher points directly to its own script in this release.
+        script = release / "lib/node_modules" / _NPM_SCRIPTS[tool]
+        if target != script or binary not in (entry, script):
+            return False
+        if binary == entry and os.readlink(entry) not in (str(script), os.path.relpath(script, entry.parent)):
+            return False
+    for directory in {binary.parent, target.parent}:
+        if boundary(directory) != (manager, "git"):
+            return False
+        while directory != home:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                return False
+            directory = directory.parent
+    return True
+
+
+def installed_directory(directory):
+    info = directory.stat()
+    if info.st_uid not in (0, os.getuid()) or info.st_mode & stat.S_IWOTH:
+        return False
+    if info.st_mode & stat.S_IWGRP and directory not in (Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+        return False
+    owner, _ = boundary(directory)
+    if owner is None:
+        return True
+    # Homebrew's prefix itself can be a Git checkout.
+    return (owner in (Path("/opt/homebrew"), Path("/usr/local"))
+            and (directory == owner / "bin" or directory.is_relative_to(owner / "Cellar")
+                 or directory.is_relative_to(owner / "Caskroom")))
+
+
+def installed_tool(binary, root, *, executable=True, lint_tool=None):
+    target = binary.resolve(strict=True)
+    if (not binary.is_absolute() or ".." in binary.parts or binary.is_relative_to(root)
+            or target.is_relative_to(root) or (executable and not os.access(target, os.X_OK))):
+        return False
+    info = target.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o6022:
+        return False
+    directory = binary.parent.resolve(strict=True)
+    if directory.is_relative_to(root):
+        return False
+    return (all(installed_directory(p) for p in {directory, target.parent})
+            or (lint_tool is not None and _manager_tool(binary, target, lint_tool)))
 
 
 def vcs_executable(name: str, root: Path) -> str:
@@ -45,10 +143,9 @@ def vcs_executable(name: str, root: Path) -> str:
         binary = Path(directory) / name
         if not binary.is_file() or not os.access(binary, os.X_OK):
             continue
-        target = binary.resolve(strict=True)
-        if binary.is_relative_to(root) or target.is_relative_to(root):
+        if not installed_tool(binary, root):
             raise CheckError("VCS must be installed outside the project")
-        return str(target)
+        return str(binary.resolve(strict=True))
     raise CheckError("VCS is not available")
 
 
@@ -66,19 +163,15 @@ def git_environment():
 
 def _git(root: Path, *args: str, timeout: float = 10) -> bytes:
     try:
-        result = subprocess.run(
-            git_command(root, *args),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            env=git_environment(),
-            check=False,
+        code, stdout, _ = linters.bounded_process(
+            "Git", git_command(root, *args), None, time.monotonic() + timeout,
+            git_environment(), output_limit=MAX_INPUT_BYTES,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, linters.LintError) as exc:
         raise SnapshotError(f"Git {args[0]} could not complete") from exc
-    if result.returncode:
-        raise SnapshotError(f"Git {args[0]} exited with code {result.returncode}")
-    return result.stdout
+    if code:
+        raise SnapshotError(f"Git {args[0]} exited with code {code}")
+    return stdout
 
 
 def _parts(path: str) -> list[str]:
@@ -103,13 +196,14 @@ def _parent_fd(root_fd: int, parts: list[str]) -> int | None:
             child = os.open(directory, DIRECTORY_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
-            try:
-                os.stat(".git", dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            # Stay within one worktree, even on a named edit from its parent.
-            os.close(fd)
-            return None
+            for marker in (".git", ".arcadia.root"):
+                try:
+                    os.stat(marker, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                # Stay within one worktree, even on a named edit from its parent.
+                os.close(fd)
+                return None
     except BaseException:
         os.close(fd)
         raise
@@ -151,7 +245,7 @@ def read_scope(data: Path) -> dict:
     return settings
 
 
-def project_settings(root: Path, data: Path, *, settings=None) -> dict:
+def project_settings(root: Path, data: Path, *, settings=None, early=False) -> dict:
     projects = (read_scope(data) if settings is None else settings)["projects"]
     if str(root) not in projects:
         return {}
@@ -159,7 +253,7 @@ def project_settings(root: Path, data: Path, *, settings=None) -> dict:
         raise CheckError("Plugin data must be outside the configured project")
     project = projects[str(root)]
     allowed = {"ruff", "config", "linters", "early"}
-    if (not isinstance(project, dict) or not project or set(project) - allowed
+    if (not isinstance(project, dict) or set(project) - allowed
             or "config" in project and "ruff" not in project
             or "early" in project and type(project["early"]) is not bool):
         raise CheckError("invalid project settings")
@@ -167,6 +261,10 @@ def project_settings(root: Path, data: Path, *, settings=None) -> dict:
         linters.validate(project)
     except linters.LintError as exc:
         raise CheckError("invalid project lint selection") from exc
+    # A timing preference alone must never mask automatic commit checks.
+    # The 0.1.2 pilot binding only identified the old private Ruff install.
+    if not has_lint(project) or project == {"ruff": str(data / PILOT_RUFF), "early": True}:
+        return {"early": False} if early and project.get("early") is False else {}
     return project
 
 
@@ -207,29 +305,35 @@ def ruff_settings(root: Path, project: dict) -> tuple[Path, Path | None] | None:
         raise CheckError("configure an absolute Ruff executable")
     if config is not None and (not isinstance(config, str) or not Path(config).is_absolute()):
         raise CheckError("configure an absolute Ruff configuration file")
-    binary = Path(executable).resolve()
-    if binary.is_relative_to(root) or Path(executable).is_relative_to(root):
+    binary = Path(executable)
+    if not installed_tool(binary, root, lint_tool="ruff"):
         raise CheckError("Ruff must be installed outside the configured worktree")
-    return binary, Path(config).resolve() if config is not None else None
+    if config is None:
+        return binary.resolve(), None
+    # Keep the lexical path for a project file. An unstaged symlink or
+    # deletion must not redirect a read of the staged configuration.
+    path = Path(config)
+    if ".." in path.parts or (not path.is_relative_to(root) and path.resolve() != path):
+        raise CheckError("Ruff configuration must have a stable location")
+    return binary.resolve(), path
 
 
 def lint_identity(root: Path, project: dict, settings) -> str:
-    """Bind the selected policy, executable identities and Ruff configuration."""
+    """Bind the policy and executables. Rules.verify separately binds config bytes."""
     identity = hashlib.sha256()
     identity.update(json.dumps(project, sort_keys=True).encode())
     try:
         identity.update(linters.identity(root, project).encode())
     except linters.LintError as exc:
         raise CheckError("Configured linter is unavailable") from exc
-    for path in settings or ():
-        if path is None:
-            continue
+    if settings:
+        path = settings[0]
         identity.update(os.fsencode(path) + b"\0")
         fd = os.open(path, FILE_FLAGS)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
-                raise CheckError("Ruff and its config must be regular files")
+                raise CheckError("Ruff must be a regular file")
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 identity.update(block)
             if _stamp(os.fstat(stream.fileno())) != _stamp(info):
@@ -274,23 +378,30 @@ def _diagnostics(root: Path, files: set[str], result: subprocess.CompletedProces
 
 def run_ruff(root, settings, files, *, source, timeout=15):
     """Send only the captured bytes. Ruff uses the name for rule selection."""
+    from tempfile import TemporaryFile
+
     executable, config = settings
-    args = ["--config", str(config)] if config is not None else ["--isolated"]
+    # Keep the no-config baseline stable across Ruff releases. A project
+    # configuration owns the entire selection when present.
+    args = ["--config", str(config)] if config is not None else ["--isolated", "--select", "E4,E7,E9,F"]
     path, = files
     args += ["--no-respect-gitignore", "--stdin-filename", str(root / path), "-"]
+    command = [
+        str(executable), "check", "--no-fix", "--no-fix-only", "--no-cache",
+        "--force-exclude", "--output-format", "json", *args,
+    ]
+    deadline = time.monotonic() + timeout
     try:
-        result = subprocess.run(
-            [
-                str(executable), "check", "--no-fix", "--no-fix-only", "--no-cache",
-                "--force-exclude", "--output-format", "json", *args,
-            ],
-            cwd=root, input=source, env={"PATH": os.defpath, "LC_ALL": "C"},
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        with TemporaryFile() as stdin:
+            stdin.write(source)
+            stdin.seek(0)
+            code, stdout, _ = linters.bounded_process(
+                "Ruff", command, root, deadline, {"PATH": os.defpath, "LC_ALL": "C"},
+                stdin=stdin,
+            )
+    except (OSError, linters.LintError) as exc:
         raise CheckError("Ruff could not complete") from exc
-    return _diagnostics(root, files, result), result.returncode
+    return _diagnostics(root, files, subprocess.CompletedProcess(command, code, stdout)), code
 
 
 def read_sources(root: Path, paths, *, limit=MAX_INPUT_BYTES) -> dict[str, bytes]:

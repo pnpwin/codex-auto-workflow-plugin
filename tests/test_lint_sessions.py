@@ -41,12 +41,12 @@ class LocalHooks(LintCase):
     def counts(self):
         return dict(self.rows("SELECT kind, count(*) FROM events GROUP BY kind"))
 
-    def test_idle_for_unconfigured_work_and_no_prompt_handler(self):
+    def test_idle_at_home_and_no_prompt_handler_or_unrelated_usage(self):
         (self.base / "nested").mkdir()
-        for cwd in (self.base, self.base / "nested"):
-            with patch.dict(os.environ, HOME=str(self.base)):
-                for name in ("PreToolUse", "PostToolUse", "PostModelRequest"):
-                    self.assertEqual(self.send(name, cwd=str(cwd)), {})
+        with patch.dict(os.environ, HOME=str(self.base)):
+            for name in ("PreToolUse", "PostToolUse", "PostModelRequest"):
+                self.assertEqual(self.send(name, cwd=str(self.base)), {})
+            self.assertEqual(self.send("PostModelRequest", cwd=str(self.base / "nested")), {})
         self.assertEqual(self.send("UserPromptSubmit", prompt="Fix the faulty function in item.py"), {})
         self.assertFalse(self.db.exists())
 
@@ -148,7 +148,9 @@ class LocalHooks(LintCase):
         with patch.object(checks.commit_lint, "_arc", return_value=os.fsencode(target)):
             result = self.send("PreToolUse", tool_name="Bash", tool_input={"command": "arc commit"})
             self.denied(result, "index")
-        self.assertFalse(self.db.exists())
+        expected = checks.digest(checks.hashlib.sha256(b"shared").hexdigest(), "first", str(target))
+        self.assertEqual(self.rows("SELECT DISTINCT turn FROM events"), [(expected,)])
+        self.assertEqual(self.counts(), {"CommitLintIncomplete": 2})
 
     def test_bad_workdir_outside_project_cannot_create_receipts(self):
         for command, workdir in (("git commit", "absent"), ("git -C absent commit", ".")):
@@ -156,21 +158,27 @@ class LocalHooks(LintCase):
                       tool_input={"workdir": workdir, "command": command})
         self.assertFalse(self.db.exists())
 
-    def test_edit_cannot_lint_a_nested_worktree_or_a_different_project(self):
+    def test_nested_worktree_discovers_its_own_policy_even_under_a_pinned_parent(self):
         for subdir in ("nested", "second"):
             folder = self.root / subdir
             folder.mkdir()
             if subdir == "nested":
                 (folder / ".git").mkdir()
+                (folder / ".flake8").write_text("[flake8]\nmax-line-length=80\n")
             else:
                 self.settings.write_text(json.dumps({"projects": {
                     str(self.root): self.project, str(folder): self.project}}))
             call = dict(tool_use_id=subdir, tool_input={"file_path": subdir + "/item.py"})
             self.send("PreToolUse", **call)
             (folder / "item.py").write_text("import os\n")
-            self.assertEqual(self.send("PostToolUse", **call), {})
+            with patch.dict(os.environ, PATH=os.defpath):
+                result = self.send("PostToolUse", **call)
+            if subdir == "nested":
+                self.assertIn("flake8 unavailable", str(result))
+            else:
+                self.assertEqual(result, {})
         self.assertEqual(self.calls(), [])
-        self.assertEqual(self.counts(), {})
+        self.assertEqual(self.counts(), {"EarlyLintIncomplete": 1})
 
     def test_replaced_path_between_inspection_and_open_is_not_linted(self):
         self.send("PreToolUse")

@@ -1,11 +1,22 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)\" -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "timeout": 180
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "command": "\"$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)\" -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
             "timeout": 30
           }
         ]
@@ -16,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "command": "\"$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)\" -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
             "timeout": 30
           }
         ]
@@ -27,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "command": "\"$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)\" -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
             "timeout": 30
           }
         ]

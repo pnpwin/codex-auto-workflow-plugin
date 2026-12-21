@@ -4,22 +4,117 @@ import argparse
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
-from native_probe import RPC, cmd, configure, env_for
+from native_probe import ROOT, RPC, cmd, configure, env_for
+
+
+CHECKS_NAME = "auto-workflow-checks"
+CHECKS_TOOLS = ("ruff", "flake8", "black", "isort", "mypy", "pyright", "eslint", "biome", "node")
+CHECKS_COMMAND = ('"$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)" '
+                  '-I -B "$PLUGIN_ROOT/hooks/checks.py"')
+HOOK_TIMEOUTS = {"sessionStart": 180, "preToolUse": 30, "postToolUse": 30, "postModelRequest": 30}
+
+
+def register_checks(codex, env, cwd, install_tools):
+    home = Path(env["CODEX_HOME"])
+    plugin = f"{CHECKS_NAME}@auto-workflow-local"
+    assert json.loads(cmd(codex, env, cwd, ["plugin", "add", plugin, "--json"]))["pluginId"] == plugin
+    source = ROOT / "plugins" / CHECKS_NAME
+    manifest = Path(".codex-plugin/plugin.json")
+    version = json.loads((source / manifest).read_text())["version"]
+    installed = home / "plugins/cache/auto-workflow-local" / CHECKS_NAME / version
+    declaration = installed / "hooks/hooks.json"
+    assert declaration.resolve() == declaration, declaration
+
+    def package_files(root):
+        return {
+            entry.relative_to(root): entry.read_bytes()
+            for entry in root.rglob("*")
+            if entry.is_file() and "__pycache__" not in entry.parts
+        }
+
+    # Local marketplace copies can contain bytecode, which -B can still load.
+    for cache in installed.rglob("__pycache__"):
+        shutil.rmtree(cache)
+    assert not any(entry.is_symlink() for entry in installed.rglob("*")), installed
+    assert package_files(installed) == package_files(source), installed
+
+    rpc = RPC(codex, env, cwd, time.monotonic() + 30, lambda _: None)
+    try:
+        rpc.initialize()
+        registration, = rpc.call("hooks/list", {"cwds": [str(cwd)]})["data"]
+        assert not registration["errors"], registration
+        hooks = registration["hooks"]
+    finally:
+        rpc.close()
+    selected = [hook for hook in hooks if hook.get("pluginId") == plugin]
+    assert len(selected) == len(HOOK_TIMEOUTS), selected
+    assert {hook["eventName"]: hook["timeoutSec"] for hook in selected} == HOOK_TIMEOUTS, selected
+    assert all(
+        hook["source"] == "plugin" and hook["handlerType"] == "command"
+        and hook["command"] == CHECKS_COMMAND and hook["enabled"]
+        and hook["trustStatus"] == "untrusted"
+        for hook in selected
+    ), selected
+
+    assert {hook["sourcePath"] for hook in selected} == {str(declaration)}, selected
+    trust = []
+    for hook in selected:
+        if hook["eventName"] == "sessionStart" and not install_tools:
+            continue
+        hashes = hook["currentHash"].split("/")
+        assert len(hashes) == 2 and all(re.fullmatch(r"sha256:[a-f0-9]{64}", part) for part in hashes), hook
+        trust.append((hook["key"], *hashes))
+    with (home / "config.toml").open("a") as out:
+        for key, declaration_hash, content_hash in trust:
+            out.write(
+                f"\n[hooks.state.{json.dumps(key)}]\ntrusted_hash = {json.dumps(declaration_hash)}"
+                f"\ntrusted_content_hash = {json.dumps(content_hash)}\n"
+            )
+    return declaration
+
+
+def verify_tools(env, cwd, data, hook_source):
+    script = """
+import sys
+from pathlib import Path
+
+hooks, cwd, data, *names = sys.argv[1:]
+sys.path.insert(0, hooks)
+from discovery import program
+
+for name in names:
+    path = Path(program(name, Path(cwd), Path(data))).resolve()
+    assert path.is_relative_to(Path(data).resolve()), (name, path)
+"""
+    verified = subprocess.run(
+        ["python3", "-I", "-B", "-c", script, str(hook_source.parent), str(cwd), str(data), *CHECKS_TOOLS],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert verified.returncode == 0, verified.stderr
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ruff", default=shutil.which("ruff"), required=not bool(shutil.which("ruff")))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ruff", help="use an existing Ruff executable without network installation")
+    mode.add_argument("--install-tools", action="store_true", help="allow official tool downloads in a fresh profile")
     args = parser.parse_args()
-    ruff = str(Path(args.ruff).resolve(strict=True))
+    if not args.install_tools:
+        ruff = args.ruff or shutil.which("ruff")
+        if not ruff:
+            parser.error("Ruff not found on PATH; pass --ruff or explicitly allow downloads with --install-tools")
+        ruff = Path(ruff).resolve(strict=True)
     codex = shutil.which("codex")
     assert codex
     with tempfile.TemporaryDirectory(prefix="lint-native-", dir="/tmp") as tmp:
@@ -33,11 +128,22 @@ def main():
             GIT_CONFIG_KEY_0="credential.https://example.invalid.helper",
             GIT_CONFIG_VALUE_0="",
             GIT_CEILING_DIRECTORIES=str(base),
-            HTTP_PROXY="http://127.0.0.1:1",
-            HTTPS_PROXY="http://127.0.0.1:1",
-            ALL_PROXY="http://127.0.0.1:1",
             NO_PROXY="127.0.0.1",
         )
+        runtime = base / "bin"
+        runtime.mkdir()
+        if args.install_tools:
+            (runtime / "python3").symlink_to(Path(sys.executable).resolve(strict=True))
+            env["PATH"] = os.pathsep.join((str(runtime), "/usr/bin", "/bin"))
+            assert not any(shutil.which(name, path=env["PATH"]) for name in (*CHECKS_TOOLS, "npm"))
+        else:
+            shutil.copy2(ruff, runtime / "ruff")
+            env.update(
+                PATH=str(runtime) + os.pathsep + env["PATH"],
+                HTTP_PROXY="http://127.0.0.1:1",
+                HTTPS_PROXY="http://127.0.0.1:1",
+                ALL_PROXY="http://127.0.0.1:1",
+            )
         cwd, git_dir = base / "fixture", base / "git-data"
         cwd.mkdir()
 
@@ -52,28 +158,11 @@ def main():
         git("commit", "-qm", "baseline", "--allow-empty")
         head = git("rev-parse", "HEAD")
         configure(codex, env, cwd, "C")
-        plugin = "auto-workflow-checks@auto-workflow-local"
-        assert json.loads(cmd(codex, env, cwd, ["plugin", "add", plugin, "--json"]))["pluginId"] == plugin
+        hook_source = register_checks(codex, env, cwd, args.install_tools)
         home = Path(env["CODEX_HOME"])
-        data = home / "plugins/data/auto-workflow-checks-auto-workflow-local"
-        data.mkdir(parents=True, exist_ok=True)
-        (data / "local_checks.json").write_text(
-            json.dumps({"projects": {str(cwd): {"ruff": ruff, "early": True}}})
-        )
-        rpc = RPC(codex, env, cwd, time.monotonic() + 30, lambda _: None)
-        try:
-            rpc.initialize()
-            hooks = rpc.call("hooks/list", {"cwds": [str(cwd)]})["data"][0]["hooks"]
-            selected = [h for h in hooks if h.get("pluginId") == plugin]
-            assert {h["eventName"] for h in selected} == {"preToolUse", "postToolUse", "postModelRequest"}
-            with (home / "config.toml").open("a") as out:
-                for hook in selected:
-                    declaration, content = hook["currentHash"].split("/")
-                    out.write(
-                        f"\n[hooks.state.{json.dumps(hook['key'])}]\ntrusted_hash = {json.dumps(declaration)}\ntrusted_content_hash = {json.dumps(content)}\n"
-                    )
-        finally:
-            rpc.close()
+        data = home / "plugins/data" / f"{CHECKS_NAME}-auto-workflow-local"
+        assert not (data / "local_checks.json").exists()
+        assert not (data / "tools").exists(), data
         requests, errors, events = [], [], []
         commands = [
             "printf 'import os\\nvalue = 1\\n' > sample.py",
@@ -91,6 +180,8 @@ def main():
                 try:
                     assert self.path == "/v1/responses"
                     req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if args.install_tools and not requests:
+                        verify_tools(env, cwd, data, hook_source)
                     requests.append(req)
                     n = len(requests)
                     if n <= len(commands):
@@ -158,7 +249,7 @@ def main():
                 + settings
                 + f'\n[model_providers.smoke]\nname = "Loopback"\nbase_url = "http://127.0.0.1:{server.server_port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nrequest_max_retries = 0\nstream_max_retries = 0\n'
             )
-            rpc = RPC(codex, env, cwd, time.monotonic() + 60, events.append)
+            rpc = RPC(codex, env, cwd, time.monotonic() + (240 if args.install_tools else 60), events.append)
             try:
                 rpc.initialize()
                 tid = rpc.call(
@@ -192,15 +283,6 @@ def main():
                 thread.join()
         assert not errors, errors
         assert len(requests) == 6
-        with closing(sqlite3.connect((data / "lint.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
-            stats = db.execute(
-                "SELECT count(*),sum(input_tokens),sum(cached_tokens),sum(output_tokens) "
-                "FROM events WHERE kind='Usage'"
-            ).fetchone()
-            assert stats == (6, 600, 180, 30), stats
-            outcomes = dict(db.execute("SELECT kind, count(*) FROM events GROUP BY kind"))
-            for kind in ("EarlyLintFinding", "CommitLintFinding", "CommitLintClean"):
-                assert outcomes.get(kind) == 1, outcomes
         executed = {
             e["params"]["item"]["id"]: e["params"]["item"]
             for e in events
@@ -209,6 +291,21 @@ def main():
         assert set(executed) == {"call-1", "call-2", "call-4", "call-5"} and all(
             item["exitCode"] == 0 for item in executed.values()
         ), executed
+        runs = [e["params"]["run"] for e in events if e.get("method") == "hook/completed"]
+        lint_runs = [
+            (run["eventName"], run["status"], run["entries"])
+            for run in runs if run["sourcePath"] == str(hook_source)
+        ]
+        assert (data / "lint.sqlite3").is_file(), lint_runs
+        with closing(sqlite3.connect((data / "lint.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            stats = db.execute(
+                "SELECT count(*),sum(input_tokens),sum(cached_tokens),sum(output_tokens) "
+                "FROM events WHERE kind='Usage'"
+            ).fetchone()
+            assert stats == (6, 600, 180, 30), stats
+            outcomes = dict(db.execute("SELECT kind, count(*) FROM events GROUP BY kind"))
+            for kind in ("EarlyLintFinding", "CommitLintFinding", "CommitLintClean"):
+                assert outcomes.get(kind) == 1, (outcomes, lint_runs)
         assert "[Auto Workflow Checks]" not in json.dumps(requests[0]["input"])
         assert "F401" not in json.dumps(requests[0]["input"]) and "F401" in json.dumps(
             requests[1]["input"]
@@ -217,7 +314,12 @@ def main():
             for e in events
             if e.get("method") == "item/completed" and e["params"]["item"].get("type") == "commandExecution"
         ]
-        runs = [e["params"]["run"] for e in events if e.get("method") == "hook/completed"]
+        startup = [
+            r for r in runs
+            if r["eventName"] == "sessionStart" and r["sourcePath"] == str(hook_source)
+            and r["status"] == "completed" and r["source"] == "plugin"
+        ]
+        assert len(startup) == int(args.install_tools), runs
         assert any(
             r["eventName"] == "preToolUse"
             and r["status"] == "blocked"
@@ -236,7 +338,10 @@ def main():
             for r in runs
         ), runs
         assert git("rev-parse", "HEAD") != head and git("show", "HEAD:sample.py") == "value = 1\n"
-        print("PASS: early F401, no premature guidance, staged block and successful retry")
+        assert not (data / "local_checks.json").exists()
+        if args.install_tools:
+            print("PASS: SessionStart installed " + ", ".join(CHECKS_TOOLS) + " by the first provider request")
+        print("PASS: automatic early F401, no premature guidance, staged block and successful retry")
 
 
 if __name__ == "__main__":

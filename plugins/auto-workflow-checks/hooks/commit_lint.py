@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import time
 
+import discovery
 import local_checks as local
 
 
@@ -111,28 +112,19 @@ def _remaining(deadline):
 
 
 def _arc(root, deadline, *args, cwd=None):
-    # Bound a single VCS response. A huge index listing or blob is an
-    # incomplete check, not a reason to run the hook out of memory.
     command = [local.vcs_executable("arc", root), *args]
-    with subprocess.Popen(command, cwd=cwd or root, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        try:
-            output = bytearray()
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ)
-                while selector.select(_remaining(deadline)):
-                    chunk = os.read(proc.stdout.fileno(), 65536)
-                    if not chunk:
-                        if proc.wait(timeout=_remaining(deadline)):
-                            raise ValueError
-                        return bytes(output)
-                    output.extend(chunk)
-                    if len(output) > MAX_ARC_BYTES:
-                        raise ValueError
-                raise TimeoutError
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+    env = {k: os.environ[k] for k in ("USER", "LOGNAME", "TMPDIR", "HOME") if k in os.environ}
+    env.update(PATH=os.defpath, LC_ALL="C")
+    try:
+        code, stdout, _ = local.linters.bounded_process(
+            "Arc", command, cwd or root, min(deadline, time.monotonic() + 10), env,
+            output_limit=MAX_ARC_BYTES,
+        )
+    except local.linters.LintError as exc:
+        raise local.SnapshotError("Arc could not read the index") from exc
+    if code:
+        raise local.SnapshotError("Arc could not read the index")
+    return stdout
 
 
 def _git_files(root, deadline, project):
@@ -152,7 +144,8 @@ def _git_files(root, deadline, project):
             raise ValueError
         path = name.decode()
         local._parts(path)
-        if mode in (b"100644", b"100755") and local.applies(project, path):
+        applies = local.applies(project, path) if project else discovery.supported(path)
+        if mode in (b"100644", b"100755") and applies:
             if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid) or path in files:
                 raise ValueError
             files[path] = oid.decode()
@@ -251,7 +244,8 @@ def _arc_files(root, deadline, project):
             raise ValueError
         path = entry["path"]
         local._parts(path)
-        if entry.get("status") in ("deleted", "removed") or not local.applies(project, path):
+        applies = local.applies(project, path) if project else discovery.supported(path, arc=True)
+        if entry.get("status") in ("deleted", "removed") or not applies:
             continue
         if (entry.get("type") != "file" or entry.get("status") not in ("new file", "added", "modified")
                 or path in files):
@@ -260,25 +254,61 @@ def _arc_files(root, deadline, project):
     return files
 
 
-def _config_matches(root, vcs, data, settings, deadline):
-    if not settings:
-        return True
-    _, config = settings
-    if config is None:
-        return True
-    configured = local.project_settings(root, data).get("config")
-    if not isinstance(configured, str):
-        return False
-    raw = Path(configured)
-    if raw.is_relative_to(root) or config.is_relative_to(root):
-        # A local symlink must not silently turn into an external config.
-        if raw != config:
-            return False
-        spec = ":" + config.relative_to(root).as_posix()
-        staged = (local._git(root, "cat-file", "blob", spec, timeout=_remaining(deadline))
-                  if vcs == "git" else _arc(root, deadline, "show", spec))
-        return staged == config.read_bytes()
-    return True
+def _git_rules(root, deadline, names, cache):
+    """Resolve tracked rules from stage zero, even when they are absent on disk."""
+    if not names:
+        return {}
+    if sum(len(os.fsencode(name)) + 1 for name in names) > 96 * 1024:
+        raise discovery.Incomplete("Too many configuration paths for Git.")
+    raw = local._git(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--",
+                     *sorted(names), timeout=_remaining(deadline))
+    ids = {}
+    for item in local._paths(raw):
+        meta, path = item.split(b"\t", 1)
+        name = path.decode()
+        mode, oid, stage = meta.split()
+        if (name not in names or mode not in (b"100644", b"100755") or stage != b"0"
+                or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid)):
+            raise discovery.Incomplete("Unsupported or unmerged project configuration in the Git index.")
+        ids[name] = oid.decode()
+    # Re-list the index on every read so replacements and deletions are visible.
+    # Git objects are immutable. Reuse the bytes only for the same object ID.
+    missing = {name: oid for name, oid in ids.items() if oid not in cache}
+    if missing:
+        for name, content in _git_blobs(root, missing, deadline).items():
+            cache[missing[name]] = content
+    return {name: cache[oid] for name, oid in ids.items()}
+
+
+def _arc_rules(root, deadline, names):
+    """Query only explicit candidate paths. An empty path list would enumerate Arcadia."""
+    if not names:
+        return {}
+    if (sum(len(os.fsencode(n)) + 1 for n in names) > 96 * 1024
+            or any(not n.isprintable() or any(c in n for c in "*?[]") for n in names)):
+        raise discovery.Incomplete("Unsupported configuration path list for Arc.")
+    listed = _arc(root, deadline, "ls-files", "--cached", "--", *sorted(names))
+    files = {}
+    remaining = discovery.MAX_RULE_BYTES
+    for path in listed.decode().splitlines():
+        if path not in names or path in files:
+            raise discovery.Incomplete("Unexpected Arc configuration listing.")
+        files[path] = _arc(root, deadline, "show", ":" + path)
+        remaining -= len(files[path])
+        if remaining < 0:
+            raise discovery.Incomplete("Arc lint configuration exceeds the size limit.")
+    return files
+
+
+def verify_arc_mount(root, target, deadline):
+    """Mount marker files alone are insufficient to enable the native toolchain."""
+    try:
+        actual = Path(_arc(root, deadline, "root", cwd=target).decode().rstrip("\n"))
+        if actual.is_absolute() and actual.resolve(strict=True) == root:
+            return
+    except (OSError, ValueError, local.CheckError, local.SnapshotError, subprocess.SubprocessError):
+        pass
+    raise discovery.Incomplete("Arc index unavailable. Check the Arc client and active mount.")
 
 
 def _check(root, vcs, data, project, deadline):
@@ -289,8 +319,7 @@ def _check(root, vcs, data, project, deadline):
     active = local.selected(project, files)
     settings = local.ruff_settings(root, active)
     identity = local.lint_identity(root, active, settings)
-    if (local.project_settings(root, data) != project
-            or not _config_matches(root, vcs, data, settings, deadline)):
+    if local.project_settings(root, data) != project:
         return CHANGED, INCOMPLETE
     if vcs == "git":
         sources = _git_blobs(root, files, deadline)
@@ -303,7 +332,18 @@ def _check(root, vcs, data, project, deadline):
             if remaining < 0:
                 return INDEX, INCOMPLETE
             sources[path] = source
-    diagnostics = local.check_sources(root, active, settings, sources, deadline=deadline, ruff_timeout=10)
+    cache = {}
+
+    def read(names):
+        if vcs == "git":
+            return _git_rules(root, deadline, names, cache)
+        return _arc_rules(root, deadline, names)
+
+    if project:
+        diagnostics = discovery.check_policy(root, active, settings, sources, read, deadline=deadline)
+    else:
+        diagnostics = discovery.check(root, data, sources, read, early=False,
+                                      arc=vcs == "arc", deadline=deadline)
     if files != listing(root, deadline, project):
         return CHANGED, INCOMPLETE
     # Arc name-status does not contain immutable blob IDs.
@@ -312,12 +352,13 @@ def _check(root, vcs, data, project, deadline):
             if _arc(root, deadline, "show", ":" + path) != source:
                 return CHANGED, INCOMPLETE
     if (local.project_settings(root, data) != project
-            or identity != local.lint_identity(root, active, local.ruff_settings(root, active))
-            or not _config_matches(root, vcs, data, settings, deadline)):
+            or identity != local.lint_identity(root, active, local.ruff_settings(root, active))):
         return CHANGED, INCOMPLETE
+    if diagnostics is None:
+        return None, None
     if not diagnostics:
         return None, "CommitLintClean"
-    tools = "project lint" if active.get("linters") else "Ruff"
+    tools = "project lint" if not project or active.get("linters") else "Ruff"
     hint = local.linters.diagnostic_hint(diagnostics)
     advice = (hint + "Recheck, stage only the intended changes, then retry the commit."
               if hint else "Fix and stage the affected files, then retry.")
@@ -326,11 +367,11 @@ def _check(root, vcs, data, project, deadline):
 
 def _project(vcs, target, data, git_scope):
     if vcs == "git":
-        root = git_scope(target)
-        if root and local.has_lint(local.project_settings(root, data)):
-            return root
-        return None
-    # Arc can be a large mount without a Git worktree.
+        return git_scope(target)
+    root, detected = local.boundary(target)
+    if detected == "arc":
+        return root
+    # Keep explicit bindings for Arc clients without mount markers.
     return next((p for p in (target, *target.parents)
                  if local.has_lint(local.project_settings(p, data))), None)
 
@@ -374,18 +415,24 @@ def guard(candidates, work, cwd, data, git_scope):
                 return reason, INCOMPLETE if root else None
             if root is None:
                 continue
+            location = data.resolve()
+            if location.is_relative_to(root) or root.is_relative_to(location):
+                return ENVIRONMENT, INCOMPLETE
             if not target.is_dir():
                 return CANDIDATE + "The selected working directory is not a directory.", INCOMPLETE
             if vcs == "arc":
-                actual = Path(_arc(root, deadline, "root", cwd=target).decode().rstrip("\n"))
-                if not actual.is_absolute() or actual.resolve(strict=True) != root:
-                    return INDEX, None
+                try:
+                    verify_arc_mount(root, target, deadline)
+                except discovery.Incomplete as exc:
+                    return str(exc), None
             elif _git_overrides_candidate():
                 return CANDIDATE + "Git environment overrides may select a different index or worktree.", INCOMPLETE
             project = local.project_settings(root, data)
-            if not local.has_lint(project):
-                return CHANGED, INCOMPLETE
             return _check(root, vcs, data, project, deadline)
+    except discovery.Incomplete as exc:
+        return f"Commit lint incomplete. {exc} No code defect established.", INCOMPLETE if root else None
+    except local.WorkspaceBusy:
+        return CHANGED, INCOMPLETE if root else None
     except (local.CheckError, FileNotFoundError, PermissionError):
         return ENVIRONMENT, INCOMPLETE if root else None
     except (local.SnapshotError, OSError, subprocess.SubprocessError, ValueError):

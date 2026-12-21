@@ -1,4 +1,4 @@
-"""Opt-in local lint adapters for bytes prepared by the checks hook."""
+"""Isolated local lint adapters for bytes prepared by the checks hook."""
 
 from __future__ import annotations
 
@@ -8,10 +8,14 @@ import os
 import re
 import selectors
 import signal
-import stat
 import subprocess
 import time
 from pathlib import Path
+
+if __package__:
+    from . import python_rules
+else:
+    import python_rules
 
 
 class LintError(ValueError):
@@ -25,15 +29,15 @@ SUFFIXES = {
     "node": {".js", ".cjs", ".mjs"},
 }
 EXTRA_OPTIONS = {
-    "flake8": {"max_line_length"},
-    "mypy": {"strict", "python_version"},
-    "pyright": {"mode", "node", "python_version"},
+    **python_rules.EXTRA_OPTIONS,
+    "pyright": python_rules.EXTRA_OPTIONS["pyright"] | {"node"},
     "node": {"module_type"},
 }
 EARLY_LINTERS = {"flake8", "node"}
 MAX_FILES = 128
 MAX_INPUT = 8 * 1024 * 1024
 MAX_OUTPUT = 512 * 1024
+MAX_PATH_BYTES = 240
 DIAGNOSTIC_LIMIT = 20
 DEFAULT_PYTHON_VERSION = "3.11"
 
@@ -54,25 +58,25 @@ def _settings(project: dict) -> dict:
         early = options.get("early", name in EARLY_LINTERS)
         if type(early) is not bool:
             raise LintError(f"{name} early must be a boolean")
-        if name == "flake8" and "max_line_length" in options:
-            limit = options["max_line_length"]
-            if type(limit) is not int or not 1 <= limit <= 1000:
-                raise LintError("flake8 max_line_length must be an integer from 1 to 1000")
-        if name == "mypy" and type(options.get("strict", False)) is not bool:
-            raise LintError("mypy strict must be a boolean")
-        if name == "pyright" and options.get("mode", "basic") not in ("off", "basic", "standard", "strict"):
-            raise LintError("pyright mode must be off, basic, standard or strict")
         if name == "node" and options.get("module_type", "auto") not in ("auto", "module", "commonjs"):
             raise LintError("node module_type must be auto, module or commonjs")
-        if "python_version" in options:
-            version = options["python_version"]
-            if not isinstance(version, str) or not re.fullmatch(r"3\.(9|1[0-9])", version):
-                raise LintError(f"{name} python_version must be between 3.9 and 3.19")
+        if name != "node":
+            try:
+                python_rules.validate_options(name, options)
+            except ValueError as exc:
+                raise LintError(str(exc)) from exc
         settings[name] = dict(options, early=early)
     return settings
 
 
 def _binary(root: Path, value: str, name: str) -> tuple[Path, tuple]:
+    # local_checks also uses this adapter. Delay the shared installation
+    # check until execution so both modules can be imported independently.
+    if __package__:
+        from .local_checks import installed_tool
+    else:
+        from local_checks import installed_tool
+
     path = Path(value)
     expected_names = {"pyright", "index.js"} if name == "pyright" else {name}
     if path.name not in expected_names or ".." in path.parts:
@@ -80,14 +84,13 @@ def _binary(root: Path, value: str, name: str) -> tuple[Path, tuple]:
     try:
         binary = path.resolve(strict=True)
         info = binary.stat()
+        trusted = installed_tool(path, root, executable=name != "pyright", lint_tool=name)
     except (OSError, RuntimeError) as exc:
         raise LintError(f"{name} executable is unavailable") from exc
-    if path.is_relative_to(root) or binary.is_relative_to(root):
+    if not trusted:
         raise LintError(f"{name} executable must be outside the checked project")
     if binary.name not in expected_names or (binary.name == "index.js" and binary.parent.name != "pyright"):
         raise LintError(f"configure the installed {name} executable")
-    if not stat.S_ISREG(info.st_mode) or (name != "pyright" and not os.access(binary, os.X_OK)):
-        raise LintError(f"{name} executable is unavailable")
     stamp = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return binary, stamp
 
@@ -112,10 +115,18 @@ def identity(root: Path, project: dict) -> str:
     return hashlib.sha256(json.dumps(identity_data, sort_keys=True).encode()).hexdigest()
 
 
+def _target(name: str, options: dict, path: str) -> bool:
+    # Oversized targets are rejected in staging without evaluating project filters.
+    return Path(path).suffix in SUFFIXES[name] and (
+        len(path) > MAX_PATH_BYTES or python_rules.applies(name, options, path)
+    )
+
+
 def applies(project: dict, path: str, *, early=False) -> bool:
-    suffix = Path(path).suffix
-    return any(suffix in SUFFIXES[name] and (not early or options["early"])
-               for name, options in _settings(project).items())
+    return any(
+        (not early or options["early"]) and _target(name, options, path)
+        for name, options in _settings(project).items()
+    )
 
 
 def validate(project: dict) -> None:
@@ -146,10 +157,17 @@ def _process(
         "PYTHONDONTWRITEBYTECODE": "1",
         "MYPYPATH": str(stage / "source"),
     }
+    code, stdout, stderr = bounded_process(name, args, stage, deadline, env)
+    return code, stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
+
+
+def bounded_process(name, args, stage, deadline, env, *, stdin=subprocess.DEVNULL,
+                    output_limit=None) -> tuple[int, bytes, bytes]:
+    """Drain both pipes under the same deadline. Kill the process group on failure."""
     _remaining(deadline)
     try:
         with subprocess.Popen(
-            args, cwd=stage, env=env, stdin=subprocess.DEVNULL,
+            args, cwd=stage, env=env, stdin=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         ) as process, selectors.DefaultSelector() as selector:
             stdout, stderr = bytearray(), bytearray()
@@ -160,7 +178,9 @@ def _process(
                     for key, _ in selector.select(_remaining(deadline)):
                         if chunk := os.read(key.fd, 65536):
                             key.data.extend(chunk)
-                            if len(stdout) + len(stderr) > MAX_OUTPUT:
+                            if ((output_limit is None and len(stdout) + len(stderr) > MAX_OUTPUT)
+                                    or (output_limit is not None
+                                        and (len(stdout) > output_limit or len(stderr) > MAX_OUTPUT))):
                                 raise LintError(f"{name} exceeded its output limit")
                         else:
                             selector.unregister(key.fileobj)
@@ -175,7 +195,7 @@ def _process(
         raise LintError("project lint reached its time limit") from exc
     except OSError as exc:
         raise LintError(f"{name} could not complete") from exc
-    return code, stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
+    return code, bytes(stdout), bytes(stderr)
 
 
 def _one_line(value: str, limit: int) -> str:
@@ -203,14 +223,33 @@ def diagnostic_hint(findings: list[str]) -> str:
 
 def _flake8(options: dict, targets: list[str]) -> list[str]:
     args = ["--isolated", "--jobs=1", "--format=%(path)s:%(row)d:%(col)d: %(code)s %(text)s"]
-    if "max_line_length" in options:
-        args.append(f"--max-line-length={options['max_line_length']}")
+    for key in sorted(python_rules.FLAKE8_LIMITS.keys() | python_rules.FLAKE8_CODES):
+        if key in options:
+            value = options[key]
+            args.append(f"--{key.replace('_', '-')}=" + (",".join(value) if isinstance(value, list) else str(value)))
+    if "exclude" in options:
+        # Already filtered by repository-relative path, including any override
+        # of Flake8's defaults. The temporary source path is irrelevant.
+        args.append("--exclude=")
+    if per_file := options.get("per_file_ignores"):
+        patterns = []
+        for pattern, codes in per_file.items():
+            path = f"source/{pattern}" if "/" in pattern else pattern
+            patterns.append(f"{path}:{','.join(codes)}")
+        args.append("--per-file-ignores=" + " ".join(patterns))
     return [*args, "--", *targets]
 
 
 def _mypy(stage: Path, options: dict) -> list[str]:
     config = stage / "mypy.ini"
-    config.write_text("[mypy]\n", encoding="utf-8")
+    settings = options.get("mypy_flags", {}).copy()
+    if "strict" in options:
+        settings["strict"] = options["strict"]
+    lines = ["[mypy]", *(f"{key} = {value}" for key, value in settings.items())]
+    lines.extend(
+        f"{key} = {','.join(options[key])}" for key in sorted(python_rules.MYPY_CODES) if key in options
+    )
+    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
     args = [
         "--config-file", str(config), "--no-site-packages", "--ignore-missing-imports",
         "--follow-imports=skip", "--explicit-package-bases", "--no-incremental",
@@ -218,8 +257,6 @@ def _mypy(stage: Path, options: dict) -> list[str]:
         "--no-error-summary", "--show-column-numbers", "--show-error-codes",
         "--python-version", options.get("python_version", DEFAULT_PYTHON_VERSION),
     ]
-    if options.get("strict"):
-        args.append("--strict")
     return [*args, "--"]
 
 
@@ -234,15 +271,13 @@ def _pyright(stage: Path, options: dict, targets: list[str]) -> list[str]:
         "venv": "empty",
         "executionEnvironments": [{"root": "source"}],
         "exclude": [],
-        "reportMissingImports": "none",
-        "reportMissingModuleSource": "none",
-        "reportMissingTypeStubs": "none",
-        "reportUnknownArgumentType": "none",
-        "reportUnknownLambdaType": "none",
-        "reportUnknownMemberType": "none",
-        "reportUnknownParameterType": "none",
-        "reportUnknownVariableType": "none",
+        **dict.fromkeys(sorted(python_rules.PYRIGHT_SUPPRESSED), "none"),
+        **options.get("diagnostics", {}),
     }
+    if "python_platform" in options:
+        rules["pythonPlatform"] = options["python_platform"]
+    if "strict_paths" in options:
+        rules["strict"] = [f"source/{pattern}" for pattern in options["strict_paths"]]
     config.write_text(json.dumps(rules), encoding="utf-8")
     return ["--project", str(config), "--outputjson", *targets]
 
@@ -261,8 +296,9 @@ def _read_findings(
                     raise ValueError
                 filename, line, column, code, message = match.groups()
                 findings.append(_finding(name, paths[filename], int(line), int(column), code, message))
-        elif name == "mypy" and status == 2:
-            # Mypy emits blocking syntax findings before its JSON reporter starts.
+        elif name == "mypy" and status == 2 and not stdout.lstrip().startswith("{"):
+            # Older mypy emits blocking findings before its JSON reporter
+            # starts. Current releases also use JSON for syntax errors.
             for record in stdout.splitlines():
                 match = re.fullmatch(r"(.+?):([0-9]+)(?::([0-9]+))?: error: (.+?) +\[([a-z-]+)\]", record)
                 if match is None:
@@ -318,7 +354,7 @@ def _stage_files(source: Path, files: dict[str, bytes], deadline: float) -> None
     for path, content in files.items():
         _remaining(deadline)
         parts = path.split("/")
-        if (len(os.fsencode(path)) > 240 or not path.isprintable() or "\\" in path
+        if (len(os.fsencode(path)) > MAX_PATH_BYTES or not path.isprintable() or "\\" in path
                 or any(part in {"", ".", ".."} or part.casefold() == ".git" for part in parts)):
             raise LintError("unsafe relative path for project lint")
         target = source.joinpath(*parts)
@@ -327,12 +363,22 @@ def _stage_files(source: Path, files: dict[str, bytes], deadline: float) -> None
             stream.write(content)
 
 
+def temporary_parent(root: Path) -> Path:
+    """Find temporary storage outside the checked project."""
+    root = root.resolve()
+    for directory in (Path("/tmp"), Path("/var/tmp")):
+        path = directory.resolve()
+        if path.is_dir() and not path.is_relative_to(root):
+            return path
+    raise LintError("project lint requires temporary storage outside the checked project")
+
+
 def run(
     root: Path, project: dict, files: dict[str, bytes], *, deadline: float, early=False,
 ) -> list[str]:
     """Lint only supplied source bytes under a shared monotonic deadline."""
     selected = {
-        name: (options, sorted(path for path in files if Path(path).suffix in SUFFIXES[name]))
+        name: (options, sorted(path for path in files if _target(name, options, path)))
         for name, options in _settings(project).items() if not early or options["early"]
     }
     candidates = {path: files[path] for _, paths in selected.values() for path in paths}
@@ -345,15 +391,8 @@ def run(
 
     _remaining(deadline)
     root = root.resolve()
-    temporary_parent = next(
-        (str(path) for directory in ("/tmp", "/var/tmp")
-         if (path := Path(directory).resolve()).is_dir() and not path.is_relative_to(root)),
-        None,
-    )
-    if temporary_parent is None:
-        raise LintError("project lint requires temporary storage outside the checked project")
     try:
-        with tempfile.TemporaryDirectory(prefix="awc-lint-", dir=temporary_parent) as temporary:
+        with tempfile.TemporaryDirectory(prefix="awc-lint-", dir=temporary_parent(root)) as temporary:
             stage = Path(temporary)
             source = stage / "source"
             _stage_files(source, candidates, deadline)

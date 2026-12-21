@@ -8,8 +8,11 @@ The plugin supplies guidance to the model. Codex handles permissions, tools,
 and continuation.
 
 **[Auto Workflow Checks](CHECKS.md)** is an optional companion to either edition.
-It reports lint issues after edits and checks the staged files before a Git or
-Arc commit. Enable it only for projects you trust and configure explicitly.
+It discovers project lint rules automatically, reports issues after named
+edits and checks staged content before a Git or Arc commit. No per-project
+registration is needed. Checks prepares missing tools in its private data
+directory at the first trusted session after install or update. See
+[setup and network requirements](CHECKS.md#installation).
 
 ## Choose one variant
 

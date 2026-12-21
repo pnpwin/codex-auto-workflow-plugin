@@ -88,6 +88,19 @@ class LintCase(unittest.TestCase):
 
 
 class CommitTests(LintCase):
+    def test_git_rejects_oversized_stdout_and_stderr(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                command = [sys.executable, "-c", (
+                    f"import sys, time; print('x' * 4096, file=sys.{stream}, flush=True); time.sleep(10)"
+                )]
+                with patch.object(checks.local, "git_command", return_value=command), \
+                        patch.object(checks.local, "MAX_INPUT_BYTES", 1024), \
+                        patch.object(checks.local.linters, "MAX_OUTPUT", 1024):
+                    with self.assertRaisesRegex(checks.local.SnapshotError, "Git ls-files could not complete") as error:
+                        checks.local._git(self.root, "ls-files", timeout=2)
+                    self.assertIn("output limit", str(error.exception.__cause__))
+
     def test_preflight_uses_local_objects_and_an_external_vcs(self):
         environment = checks.local.git_environment()
         self.assertEqual(environment["GIT_NO_LAZY_FETCH"], "1")
@@ -139,12 +152,13 @@ class CommitTests(LintCase):
         self.stage("import os\n", "example.md")
         self.assertEqual(self.pre(), {})
 
-    def test_no_scope_and_no_trusted_linter(self):
+    def test_legacy_empty_project_map_uses_discovery(self):
         self.stage("import os\n")
         self.settings.write_text('{"projects":{}}')
-        self.assertEqual(self.pre(), {})
-        self.assertEqual(self.pre("git commit -a"), {})
-        self.assertFalse(self.calls())
+        with patch.dict(os.environ, PATH=str(self.base) + os.pathsep + os.defpath):
+            self.denied(self.pre(), "F401")
+            self.denied(self.pre("git commit -a"), "candidate")
+        self.assertEqual(len(self.calls()), 1)
 
     def test_plain_reads_help_and_dry_run_do_not_invoke_ruff(self):
         self.stage("import os\n")
@@ -164,6 +178,12 @@ class CommitTests(LintCase):
             with self.subTest(cmd=cmd):
                 self.denied(self.pre(cmd), "candidate")
         self.assertFalse(self.calls())
+
+    def test_explicit_workdir_cannot_select_a_checkout_inside_profile_data(self):
+        nested = self.data / "inner"
+        (nested / ".git").mkdir(parents=True)
+        with patch.object(checks.commit_lint, "_check", side_effect=AssertionError):
+            self.denied(self.pre(workdir=str(nested)), "environment")
 
     def test_nested_directory_and_explicit_workdir(self):
         (self.root / "sub").mkdir()
@@ -187,15 +207,14 @@ class CommitTests(LintCase):
 
     def test_change_during_lint_requires_retry(self):
         self.stage("good = 1\n")
-        original = subprocess.run
+        original = checks.local.run_ruff
 
-        def mutate(cmd, **kwargs):
-            result = original(cmd, **kwargs)
-            if cmd[0] == str(self.binary):
-                self.stage("import os\n")
+        def mutate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.stage("import os\n")
             return result
 
-        with patch.object(subprocess, "run", side_effect=mutate):
+        with patch.object(checks.local, "run_ruff", side_effect=mutate):
             self.denied(self.pre(), "changed")
         self.denied(self.pre(), "F401")
 
@@ -204,23 +223,26 @@ class CommitTests(LintCase):
         self.configure(config=str(cfg))
         self.stage("import os\n")
         cfg.write_text('exclude = ["target.py"]\n')
-        self.denied(self.pre(), "config")
-        self.assertFalse(self.calls())
+        self.denied(self.pre(), "F401")
+        cfg.unlink()
+        self.denied(self.pre(), "F401")
+        self.stage("pass\n")
+        self.assertEqual(self.pre(), {})
+        self.assertEqual(len(self.calls()), 3)
 
     def test_change_only_to_staged_config_requires_retry(self):
         cfg = self.stage('[lint]\n', 'ruff.toml')
         self.configure(config=str(cfg))
         self.stage("good = 1\n")
-        original = subprocess.run
+        original = checks.local.run_ruff
 
-        def change_rules(cmd, **kwargs):
-            result = original(cmd, **kwargs)
-            if cmd[0] == str(self.binary):
-                self.stage('select = ["F"]\n', "ruff.toml")
-                cfg.write_text("[lint]\n")
+        def change_rules(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.stage('select = ["F"]\n', "ruff.toml")
+            cfg.write_text("[lint]\n")
             return result
 
-        with patch.object(subprocess, "run", side_effect=change_rules):
+        with patch.object(checks.local, "run_ruff", side_effect=change_rules):
             self.denied(self.pre(), "config")
         self.assertEqual(len(self.calls()), 1)
 
@@ -232,8 +254,10 @@ class CommitTests(LintCase):
         other.write_text('exclude = ["target.py"]\n')
         cfg.unlink()
         cfg.symlink_to(other)
-        self.denied(self.pre(), "config")
-        self.assertFalse(self.calls())
+        self.denied(self.pre(), "F401")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(cfg.is_symlink())
+        self.assertEqual(other.read_text(), 'exclude = ["target.py"]\n')
 
     def test_multiple_roots_do_not_hide_a_checked_candidate(self):
         other = self.base / "other"
@@ -294,36 +318,32 @@ class CommitTests(LintCase):
 
     def test_timeout_and_binary_change_hold_commit(self):
         self.stage("x = 1\n")
-        original = subprocess.run
+        original = checks.local.run_ruff
 
-        def timeout(cmd, **kwargs):
-            if cmd[0] == str(self.binary):
-                raise subprocess.TimeoutExpired(cmd, 1)
-            return original(cmd, **kwargs)
+        def timeout(*args, source, timeout):
+            return original(*args, source=source, timeout=0)
 
-        def change(cmd, **kwargs):
-            result = original(cmd, **kwargs)
-            if cmd[0] == str(self.binary):
-                self.binary.write_text("#!/bin/sh\nexit 1\n")
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.binary.write_text("#!/bin/sh\nexit 1\n")
             return result
 
-        with patch.object(subprocess, "run", side_effect=timeout):
+        with patch.object(checks.local, "run_ruff", side_effect=timeout):
             self.denied(self.pre(), "environment")
-        with patch.object(subprocess, "run", side_effect=change):
+        with patch.object(checks.local, "run_ruff", side_effect=change):
             self.denied(self.pre(), "changed")
 
     def test_arc_input_changes_during_lint(self):
         index = self.arc_fixture()
         index.write_text("answer = 42\n")
-        original = subprocess.run
+        original = checks.local.run_ruff
 
-        def change(cmd, **kwargs):
-            result = original(cmd, **kwargs)
-            if cmd[0] == str(self.binary):
-                index.write_text("import os\n")
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            index.write_text("import os\n")
             return result
 
-        with patch.object(subprocess, "run", side_effect=change):
+        with patch.object(checks.local, "run_ruff", side_effect=change):
             self.denied(self.pre("arc commit -m update"), "changed")
         self.denied(self.pre("arc commit -m update"), "F401")
 

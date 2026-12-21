@@ -1,24 +1,27 @@
-"""Post-edit diagnostics for explicitly configured projects."""
+"""Post-edit diagnostics for named changes in a single workspace."""
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import re
 import shlex
 import time
 
-from commit_lint import SHELL_PART
+from commit_lint import SHELL_PART, verify_arc_mount
+import discovery
 import local_checks as local
 
 
 def scope(cwd, git_root, data, settings=None):
-    """Match an explicitly configured worktree, including non-Git workspaces."""
+    """A nested worktree always owns its rules."""
     settings = settings if settings is not None else local.read_scope(data)
-    roots = (git_root,) if git_root else (cwd, *cwd.parents)
-    for root in roots:
-        project = local.project_settings(root, data, settings=settings)
-        if local.has_lint(project):
+    root = git_root or local.boundary(cwd)[0]
+    if root:
+        return root
+    for root in (cwd, *cwd.parents):
+        if str(root) in settings["projects"]:
             return root
-    return None
+    return discovery.folder(cwd)
 
 
 def targets(event):
@@ -52,6 +55,44 @@ def targets(event):
     return []
 
 
+def worktrees(root, cwd, names):
+    """Split a named multi-root edit before reading any project configuration."""
+    groups = {}
+    if not root and cwd != Path.home().resolve():
+        return groups
+    for name in names:
+        workspace = root or cwd
+        target = cwd / name
+        owner = root
+        if not target.is_relative_to(workspace):
+            # An explicitly named sibling checkout can own its own edit. Do
+            # not infer standalone files, hidden folders or relative escapes.
+            if (not root or not Path(name).is_absolute() or root.parent == root.parent.parent
+                    or not target.is_relative_to(root.parent)):
+                continue
+            workspace, owner = root.parent, None
+        parts = target.relative_to(workspace).parts
+        if not parts or any(part.casefold() in {"..", ".git", ".arc", ".codex"} for part in parts):
+            continue
+        if not owner and parts[0].startswith("."):
+            continue
+        # Inspect only literal ancestors. In particular do not resolve directory
+        # links into other projects, even if a nested worktree exists there.
+        current = workspace
+        for part in parts[:-1]:
+            current /= part
+            if current.is_symlink():
+                break
+            if local.marker(current):
+                owner = current
+        else:
+            if owner:
+                groups.setdefault(owner, []).append(name)
+    if len(groups) > 16:
+        raise discovery.Incomplete("Too many worktrees in one edit.")
+    return groups
+
+
 def capture(root, cwd, names, project, projects):
     paths = set()
     for name in names:
@@ -61,7 +102,9 @@ def capture(root, cwd, names, project, projects):
         path = candidate.relative_to(root)
         if any(part.casefold() == ".git" for part in path.parts):
             continue
-        if not local.applies(project, path, early=True):
+        applicable = (local.applies(project, path, early=True) if project
+                      else discovery.supported(path, arc=(root / ".arcadia.root").is_file()))
+        if not applicable:
             continue
         if any(str(p) in projects for p in candidate.parents if p != root and p.is_relative_to(root)):
             continue
@@ -74,18 +117,30 @@ def fingerprints(files):
             for p, b in files.items()}
 
 
-def check(root, project, data, files, previous):
+def check(root, project, data, files, previous, *, deadline=None):
     """None means no applicable change. An empty list means the tools ran cleanly."""
     sources = {path: content for path, content in files.items()
                if previous.get(hashlib.sha256(path.encode()).hexdigest()) != hashlib.sha256(content).hexdigest()}
     if not sources:
         return None
-    deadline = time.monotonic() + 15
-    active = local.selected(project, sources, early=True)
-    settings = local.ruff_settings(root, active)
-    identity = local.lint_identity(root, active, settings)
-    findings = local.check_sources(root, active, settings, sources, deadline=deadline, ruff_timeout=15)
-    if (sources != local.read_sources(root, sources) or local.project_settings(root, data) != project
-            or identity != local.lint_identity(root, active, local.ruff_settings(root, active))):
+    if deadline is None:
+        deadline = time.monotonic() + 15
+
+    def read(names):
+        return local.read_sources(root, names, limit=discovery.MAX_RULE_BYTES)
+
+    if project:
+        active = local.selected(project, sources, early=True)
+        settings = local.ruff_settings(root, active)
+        identity = local.lint_identity(root, active, settings)
+        findings = discovery.check_policy(root, active, settings, sources, read, deadline=deadline, early=True)
+        if identity != local.lint_identity(root, active, local.ruff_settings(root, active)):
+            raise local.WorkspaceBusy("Lint configuration changed")
+    else:
+        arc = local.boundary(root)[1] == "arc"
+        if arc:
+            verify_arc_mount(root, root, deadline)
+        findings = discovery.check(root, data, sources, read, early=True, arc=arc, deadline=deadline)
+    if sources != local.read_sources(root, sources) or local.project_settings(root, data, early=True) != project:
         raise local.WorkspaceBusy("Edited input or lint configuration changed again")
     return findings
