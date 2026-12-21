@@ -28,7 +28,7 @@ for name, mode, label, about in [
     p = R / "plugins" / name
     checks = mode == "checks"
     put(p / ".codex-plugin/plugin.json", {
-        "name": name, "version": "0.1.1" if checks else "0.4.0", "description": about, "license": "MIT",
+        "name": name, "version": "0.1.2" if checks else "0.4.0", "description": about, "license": "MIT",
         "hooks": "./hooks/hooks.json", "interface": {"displayName": label},
     })
     command = ('python3 -I -B "$PLUGIN_ROOT/hooks/checks.py"' if checks else

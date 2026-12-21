@@ -1,6 +1,6 @@
 {
   "name": "auto-workflow-checks",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Optional post-edit diagnostics and staged Git and Arc lint checks for configured projects.",
   "license": "MIT",
   "hooks": "./hooks/hooks.json",
