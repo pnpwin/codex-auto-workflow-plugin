@@ -245,19 +245,15 @@ def read_scope(data: Path) -> dict:
     return settings
 
 
-def project_settings(root: Path, data: Path, *, settings=None) -> dict:
+def project_settings(root: Path, data: Path, *, settings=None, early=False) -> dict:
     projects = (read_scope(data) if settings is None else settings)["projects"]
     if str(root) not in projects:
         return {}
     if data.resolve().is_relative_to(root.resolve()):
         raise CheckError("Plugin data must be outside the configured project")
     project = projects[str(root)]
-    # 0.1.2's bundled pilot binding merely points at the private installation.
-    # It must not pin those worktrees to Ruff-only after automatic discovery.
-    if project == {"ruff": str(data / PILOT_RUFF), "early": True}:
-        return {}
     allowed = {"ruff", "config", "linters", "early"}
-    if (not isinstance(project, dict) or not project or set(project) - allowed
+    if (not isinstance(project, dict) or set(project) - allowed
             or "config" in project and "ruff" not in project
             or "early" in project and type(project["early"]) is not bool):
         raise CheckError("invalid project settings")
@@ -265,6 +261,10 @@ def project_settings(root: Path, data: Path, *, settings=None) -> dict:
         linters.validate(project)
     except linters.LintError as exc:
         raise CheckError("invalid project lint selection") from exc
+    # A timing preference alone must never mask automatic commit checks.
+    # The 0.1.2 pilot binding only identified the old private Ruff install.
+    if not has_lint(project) or project == {"ruff": str(data / PILOT_RUFF), "early": True}:
+        return {"early": False} if early and project.get("early") is False else {}
     return project
 
 

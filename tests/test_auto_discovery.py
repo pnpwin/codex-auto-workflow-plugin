@@ -167,6 +167,39 @@ class DiscoveryTests(DefaultCase):
         self.assertFalse(self.calls())
         self.assertEqual(self.settings.read_bytes(), policy)
 
+    def test_legacy_timing_only_selects_automatic_rules_on_edit_and_commit(self):
+        for enabled in (True, False):
+            with self.subTest(early=enabled):
+                binding = {"projects": {str(self.root): {"early": enabled}}}
+                self.settings.write_text(json.dumps(binding))
+                policy = self.settings.read_bytes()
+                before = len(self.calls())
+                reply = self.edit("target.py", "import os\n")
+                self.assertEqual("F401" in str(reply), enabled)
+                self.assertEqual(len(self.calls()), before + int(enabled))
+                self.git("add", "target.py")
+                (self.root / "target.py").write_text("value = 1\n")
+                self.denied(self.pre(), "F401")
+                self.assertEqual(self.calls()[-1], ["target.py", "import os\n"])
+                self.assertEqual(self.settings.read_bytes(), policy)
+
+    def test_empty_bindings_do_not_mask_project_rules(self):
+        self.stage("[flake8]\nmax-line-length=80\n", ".flake8")
+        for binding in ({}, {"linters": {}}):
+            with self.subTest(binding=binding):
+                self.settings.write_text(json.dumps({"projects": {str(self.root): binding}}))
+                (self.root / "target.py").write_text("value = 1\n")
+                self.assertIn("flake8 unavailable", str(self.edit("target.py", "import os\n")))
+                self.git("add", "target.py")
+                self.denied(self.pre(), "flake8 unavailable")
+                self.assertFalse(self.calls())
+
+    def test_migration_does_not_accept_malformed_bindings(self):
+        for policy in (None, [], {"early": 1}, {"early": 1, "ruff": str(self.data / checks.local.PILOT_RUFF)}):
+            self.settings.write_text(json.dumps({"projects": {str(self.root): policy}}))
+            with self.assertRaises(checks.local.CheckError):
+                checks.local.project_settings(self.root, self.data)
+
     def test_cache_is_bounded_to_one_snapshot_and_observes_replaced_rules(self):
         import tomllib
         doc = "[tool.ruff]\nline-length=100\n[tool.mypy]\nstrict=true\n[tool.black]\n"

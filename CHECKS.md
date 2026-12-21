@@ -129,9 +129,12 @@ diagnostic. It does not silently substitute different rules.
   Limits include 2 MiB of configuration, 128 files and 8 MiB per isolated
   adapter batch. A real project CI run is still useful.
 - Upgrading from 0.1.2 requires no new file. Unlisted projects now participate.
-  Entries containing only `early: true` and the private
-  `tools/ruff-0.14.10/bin/ruff` installation use automatic mode too. Other
-  explicit entries in `local_checks.json` retain their existing policy.
+  Empty project entries, entries with only `early: true` and empty linter
+  maps use automatic discovery. With no tool selection, `early: false` disables edit feedback
+  only. Staged checks still use project rules. The 0.1.2 pilot binding
+  (`early: true` plus the private `tools/ruff-0.14.10/bin/ruff` path)
+  also switches to automatic discovery. Other explicit tool selections
+  in `local_checks.json` retain their existing policy.
   Pinned Ruff files inside a worktree and their relative `extend` chains
   come from the same snapshot as the code, even when missing on disk.
   An explicitly pinned file outside the project must be self-contained.

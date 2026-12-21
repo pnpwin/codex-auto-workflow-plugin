@@ -217,7 +217,7 @@ def named_edits(event, root, cwd, names, data, settings):
             continue
         target = event if owner == root else event | {"cwd": str(owner)}
         try:
-            policy = local.project_settings(owner, data, settings=settings)
+            policy = local.project_settings(owner, data, settings=settings, early=True)
             if not policy.get("early", True):
                 continue
             result = edit(target, owner, cwd, paths, data, policy, settings["projects"], deadline)

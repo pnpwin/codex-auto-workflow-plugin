@@ -141,6 +141,6 @@ def check(root, project, data, files, previous, *, deadline=None):
         if arc:
             verify_arc_mount(root, root, deadline)
         findings = discovery.check(root, data, sources, read, early=True, arc=arc, deadline=deadline)
-    if sources != local.read_sources(root, sources) or local.project_settings(root, data) != project:
+    if sources != local.read_sources(root, sources) or local.project_settings(root, data, early=True) != project:
         raise local.WorkspaceBusy("Edited input or lint configuration changed again")
     return findings
