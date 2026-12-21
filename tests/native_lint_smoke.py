@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -26,6 +27,7 @@ def main():
         base = Path(tmp).resolve()
         env = env_for(base)
         env.update(
+            PATH=str(Path(ruff).parent) + os.pathsep + env["PATH"],
             PYTHONNOUSERSITE="1",
             GIT_CONFIG_GLOBAL="/dev/null",
             # Match the scoped Git configuration supplied to hooks by Desktop.
@@ -56,10 +58,7 @@ def main():
         assert json.loads(cmd(codex, env, cwd, ["plugin", "add", plugin, "--json"]))["pluginId"] == plugin
         home = Path(env["CODEX_HOME"])
         data = home / "plugins/data/auto-workflow-checks-auto-workflow-local"
-        data.mkdir(parents=True, exist_ok=True)
-        (data / "local_checks.json").write_text(
-            json.dumps({"projects": {str(cwd): {"ruff": ruff, "early": True}}})
-        )
+        assert not (data / "local_checks.json").exists()
         rpc = RPC(codex, env, cwd, time.monotonic() + 30, lambda _: None)
         try:
             rpc.initialize()
@@ -192,6 +191,11 @@ def main():
                 thread.join()
         assert not errors, errors
         assert len(requests) == 6
+        assert (data / "lint.sqlite3").is_file(), [
+            (e["params"]["run"].get("eventName"), e["params"]["run"].get("status"),
+             e["params"]["run"].get("entries"))
+            for e in events if e.get("method") == "hook/completed"
+        ]
         with closing(sqlite3.connect((data / "lint.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
             stats = db.execute(
                 "SELECT count(*),sum(input_tokens),sum(cached_tokens),sum(output_tokens) "
@@ -236,7 +240,8 @@ def main():
             for r in runs
         ), runs
         assert git("rev-parse", "HEAD") != head and git("show", "HEAD:sample.py") == "value = 1\n"
-        print("PASS: early F401, no premature guidance, staged block and successful retry")
+        assert not (data / "local_checks.json").exists()
+        print("PASS: automatic early F401, no premature guidance, staged block and successful retry")
 
 
 if __name__ == "__main__":

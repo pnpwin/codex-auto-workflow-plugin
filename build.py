@@ -23,12 +23,12 @@ entries = []
 for name, mode, label, about in [
     ("auto-workflow", "suggest", "Auto Workflow: Plan and TODO", "Native TODO; proposes Goals without preauthorizing creation."),
     ("auto-workflow-goals", "automatic", "Auto Workflow: Opt-in Automatic Goals", "Native TODO for multi-step work and automatic Goals for outcomes that need continuation."),
-    ("auto-workflow-checks", "checks", "Auto Workflow Checks", "Optional post-edit diagnostics and staged Git and Arc lint checks for configured projects."),
+    ("auto-workflow-checks", "checks", "Auto Workflow Checks", "Automatic post-edit diagnostics and staged Git and Arc lint checks using project rules."),
 ]:
     p = R / "plugins" / name
     checks = mode == "checks"
     put(p / ".codex-plugin/plugin.json", {
-        "name": name, "version": "0.1.2" if checks else "0.4.0", "description": about, "license": "MIT",
+        "name": name, "version": "0.2.0" if checks else "0.4.0", "description": about, "license": "MIT",
         "hooks": "./hooks/hooks.json", "interface": {"displayName": label},
     })
     command = ('python3 -I -B "$PLUGIN_ROOT/hooks/checks.py"' if checks else

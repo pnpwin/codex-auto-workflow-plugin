@@ -1,5 +1,6 @@
 """Exercise trusted per-project selection through real Git and the hook dispatcher."""
 import json
+import sys
 from unittest.mock import patch
 
 from test_commit_lint import LintCase, checks
@@ -58,6 +59,23 @@ class ProjectLintTests(LintCase):
         self.assertNotIn("F401", str(result))
         self.git("add", "target.py")
         self.denied(self.pre(), "environment")
+
+    def test_ruff_rejects_oversized_stdout_and_stderr(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                self.binary.write_text(
+                    f"#!{sys.executable}\n"
+                    "import sys, time\n"
+                    "print('[]')\n"
+                    f"print(' ' * 4096, file=sys.{stream}, flush=True)\n"
+                    "time.sleep(10)\n"
+                )
+                with patch.object(checks.local.linters, "MAX_OUTPUT", 1024):
+                    with self.assertRaisesRegex(checks.local.CheckError, "Ruff could not complete") as error:
+                        checks.local.run_ruff(
+                            self.root, (self.binary, None), {"target.py"}, source=b"value = 1\n", timeout=2,
+                        )
+                    self.assertIn("output limit", str(error.exception.__cause__))
 
     def test_no_outside_path_or_symlink_input(self):
         external = self.base / "external.py"
@@ -126,7 +144,7 @@ class ProjectLintTests(LintCase):
         other = self.base / "other"
         other.mkdir()
         (other / ".git").mkdir()
-        self.assertIsNone(checks.early_lint.scope(other, other, self.data))
+        self.assertEqual(checks.early_lint.scope(other, other, self.data), other)
         self.assertFalse(checks.local.has_lint(checks.local.project_settings(other, self.data)))
 
     def test_non_git_named_edit_avoids_tree_scan(self):

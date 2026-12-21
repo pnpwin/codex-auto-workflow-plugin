@@ -81,7 +81,9 @@ class HookTests(unittest.TestCase):
                                  {"PreToolUse", "PostToolUse", "PostModelRequest"})
                 self.assertFalse((p / ".codex").exists())
                 self.assertEqual({f.name for f in (p / "hooks").glob("*.py")}, {
-                    "checks.py", "early_lint.py", "commit_lint.py", "linters.py", "local_checks.py"})
+                    "checks.py", "early_lint.py", "commit_lint.py", "linters.py", "local_checks.py",
+                    "discovery.py", "python_rules.py", "arc_style.py", "formatters.py", "js_lint.py"})
+                self.assertTrue((p / "hooks/eslint_static.cjs").is_file())
                 continue
             self.assertEqual(set(json.loads((p / m["hooks"]).read_text())["hooks"]), {"UserPromptSubmit", "SubagentStart"})
             self.assertEqual((p / "hooks/route.py").read_bytes(), (R / "src/route.py").read_bytes())

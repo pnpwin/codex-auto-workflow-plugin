@@ -1,20 +1,52 @@
 """Local lint hooks. Never grant permissions or execute a command supplied by the model."""
-from contextlib import closing, contextmanager
-import hashlib
 import json
 import os
-from pathlib import Path
-import re
-import sqlite3
-import stat
 import sys
-import time
 
-# -I omits the script directory. Import only the installed sibling modules.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import commit_lint
-import early_lint
-import local_checks as local
+
+def _read_event():
+    limit = 8 * 1024 * 1024
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) <= limit:
+        try:
+            event = json.loads(raw)
+            if isinstance(event, dict):
+                return event
+        except (ValueError, RecursionError):
+            pass
+    print("Checks unavailable. Check the hook input and local plugin setup.", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _unrelated(request):
+    # Most shell calls cannot be a commit or one of the supported redirect edits.
+    if (request.get("hook_event_name") in ("PreToolUse", "PostToolUse")
+            and request.get("tool_name") in ("Bash", "exec_command")
+            and isinstance(request.get("tool_input"), dict)):
+        fields = request["tool_input"]
+        command = fields.get("command", fields.get("cmd"))
+        return isinstance(command, str) and ">" not in command and "commit" not in command
+    return False
+
+
+if __name__ == "__main__" and _unrelated(request := _read_event()):
+    print("{}")
+    raise SystemExit(0)
+else:
+    from contextlib import closing, contextmanager
+    import hashlib
+    from pathlib import Path
+    import re
+    import sqlite3
+    import stat
+    import time
+
+    # -I omits the script directory. Import only the installed sibling modules.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import commit_lint
+    import discovery
+    import early_lint
+    import local_checks as local
 
 
 def digest(*values):
@@ -22,14 +54,8 @@ def digest(*values):
 
 
 def git_scope(cwd):
-    """Stop at the nearest worktree, including a linked one. Do not list HOME."""
-    home = Path.home().resolve()
-    for path in (cwd, *cwd.parents):
-        if path == home or path == path.parent:
-            break
-        if os.path.lexists(path / ".git"):
-            return path
-    return None
+    root, vcs = local.boundary(cwd)
+    return root if vcs == "git" else None
 
 
 def deny(reason):
@@ -47,7 +73,7 @@ def _private_data(data, cwd):
             or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode)):
         raise ValueError("untrusted data")
     location = data.resolve()
-    tree = git_scope(cwd)
+    tree = local.boundary(cwd)[0]
     if cwd.is_relative_to(location) or tree and location.is_relative_to(tree):
         raise ValueError("overlapping plugin data")
     settings = local.read_scope(data)
@@ -139,7 +165,7 @@ def completed(event):
             and event.get("status") in (None, "completed", "ok", "success", "succeeded"))
 
 
-def edit(event, root, cwd, names, data, project, projects):
+def edit(event, root, cwd, names, data, project, projects, deadline):
     if not all(event.get(k) for k in ("session_id", "turn_id", "tool_use_id")):
         return {}
     key = digest(str(root), str(cwd), event["session_id"], event["turn_id"],
@@ -171,13 +197,43 @@ def edit(event, root, cwd, names, data, project, projects):
     if previous is None:
         raise local.CheckError("Early baseline unavailable")
     files = early_lint.capture(root, cwd, names, project, projects)
-    findings = early_lint.check(root, project, data, files, previous)
+    findings = early_lint.check(root, project, data, files, previous, deadline=deadline)
     if findings is not None:
         record(data, event, "EarlyLintFinding" if findings else "EarlyLintClean")
     if findings:
         return feedback("Early lint on edited files. " + local.linters.diagnostic_hint(findings)
                         + "Recheck before committing.\n" + "\n".join(findings))
     return {}
+
+
+def named_edits(event, root, cwd, names, data, settings):
+    """Keep distinct baselines, tool selections and receipts for nested worktrees."""
+    groups = early_lint.worktrees(root, cwd, names)
+    deadline = time.monotonic() + 15
+    messages = []
+    for owner, paths in groups.items():
+        if data.resolve().is_relative_to(owner) or owner.is_relative_to(data.resolve()):
+            continue
+        target = event if owner == root else event | {"cwd": str(owner)}
+        try:
+            policy = local.project_settings(owner, data, settings=settings)
+            if not policy.get("early", True):
+                continue
+            result = edit(target, owner, cwd, paths, data, policy, settings["projects"], deadline)
+            if not result:
+                continue
+            message = result["hookSpecificOutput"]["additionalContext"]
+        except (local.CheckError, local.SnapshotError, OSError, sqlite3.Error, ValueError) as exc:
+            if event["hook_event_name"] != "PostToolUse":
+                continue
+            record(data, target, "EarlyLintIncomplete")
+            detail = str(exc) if isinstance(exc, discovery.Incomplete) else "Check the local setup and changed files."
+            message = f"Early lint incomplete. {detail} No code defect established. The commit check runs separately."
+        if owner != root:
+            label = os.path.relpath(owner, root or cwd)
+            message = local._single_line(label, 160) + "/\n" + message
+        messages.append(message)
+    return feedback("\n".join(messages)[:12000]) if messages else {}
 
 
 def handle(event, data):
@@ -191,35 +247,39 @@ def handle(event, data):
     names = early_lint.targets(event) if not candidate and name != "PostModelRequest" else []
     if not candidate and name != "PostModelRequest" and not names:
         return {}
-    if not os.path.lexists(data / "local_checks.json"):
-        return {}
     try:
         cwd = Path(event["cwd"]).resolve(strict=True)
+        if not data.exists() and data.is_absolute():
+            # A new Codex profile need not have a plugins/data directory yet.
+            workspace = local.boundary(cwd)[0] or cwd
+            if (not data.resolve().is_relative_to(workspace)
+                    or workspace == Path.home().resolve() and data.resolve().is_relative_to(workspace / ".codex/plugins/data")):
+                data.mkdir(mode=0o700, parents=True, exist_ok=True)
         settings = _private_data(data, cwd)
         if candidate:
             work = args.get("workdir") or args.get("cwd") or "."
             refusal, outcome = commit_lint.guard(candidate, work, cwd, data, git_scope)
             if outcome:
-                record(data, event, outcome)
+                target = (cwd / work / candidate[0][1]).resolve()
+                record(data, event | {"cwd": str(target)}, outcome)
             return deny(refusal) if refusal else {}
         if shell and name != "PostModelRequest":
             cwd = (cwd / (args.get("workdir") or args.get("cwd") or ".")).resolve(strict=True)
+            event = event | {"cwd": str(cwd)}
         git = git_scope(cwd)
         root = early_lint.scope(cwd, git, data, settings)
-        if not root:
+        if root and data.resolve().is_relative_to(root):
             return {}
         if name == "PostModelRequest":
-            record(data, event, "Usage")
+            if root and (str(root) in settings["projects"] or git or (root / ".arcadia.root").is_file()
+                    or any((root / key).is_file() for key in discovery.MARKERS)):
+                record(data, event, "Usage")
             return {}
-        project = settings["projects"][str(root)]
-        if not project.get("early", True):
-            return {}
-        try:
-            return edit(event, root, cwd, names, data, project, settings["projects"])
-        except (local.CheckError, local.SnapshotError, OSError, sqlite3.Error, ValueError):
-            if name == "PostToolUse":
-                record(data, event, "EarlyLintIncomplete")
-            raise
+        return named_edits(event, root, cwd, names, data, settings)
+    except discovery.Incomplete as exc:
+        if name == "PostToolUse":
+            return feedback(f"Early lint incomplete. {exc} No code defect established.")
+        return deny(str(exc)) if candidate else {}
     except (local.CheckError, local.SnapshotError, OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         if candidate:
             return deny(commit_lint.ENVIRONMENT)
@@ -229,17 +289,8 @@ def handle(event, data):
         return {}
 
 
-def main():
-    os.umask(0o077)
-    event = {}
+def main(event):
     try:
-        limit = 8 * 1024 * 1024
-        raw = sys.stdin.buffer.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError
-        event = json.loads(raw)
-        if not isinstance(event, dict):
-            raise ValueError
         return handle(event, Path(os.environ["PLUGIN_DATA"]))
     except Exception:
         # Never echo exception strings or user input into logs or agent context.
@@ -253,4 +304,5 @@ def main():
 
 
 if __name__ == "__main__":
-    print(json.dumps(main(), ensure_ascii=True))
+    os.umask(0o077)
+    print(json.dumps(main(request), ensure_ascii=True))
