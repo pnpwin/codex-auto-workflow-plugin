@@ -129,20 +129,6 @@ def record(data, event, kind):
         return
 
 
-def edit_intent(event):
-    tool = event.get("tool_name")
-    if tool in {"apply_patch", "Edit", "Write", "MultiEdit"}:
-        return True
-    args = event.get("tool_input")
-    if tool not in {"Bash", "exec_command"} or not isinstance(args, dict):
-        return False
-    command = args.get("command", args.get("cmd"))
-    return isinstance(command, str) and bool(re.search(
-        r"(?:^|[;&|]\s*)(?:touch|mkdir|mv|cp|tee|rm|apply_patch)\s"
-        r"|(?:^|\s)sed\s+-i|\.(?:write_text|write_bytes)\s*\("
-        r"|(?:^|\s)>{1,2}\s*(?![&/\s])[^\s]+", command))
-
-
 def completed(event):
     response = event.get("tool_response")
     if isinstance(response, dict) and (response.get("session_id") is not None
@@ -153,7 +139,7 @@ def completed(event):
             and event.get("status") in (None, "completed", "ok", "success", "succeeded"))
 
 
-def edit(event, root, cwd, git, data, project, projects):
+def edit(event, root, cwd, names, data, project, projects):
     if not all(event.get(k) for k in ("session_id", "turn_id", "tool_use_id")):
         return {}
     key = digest(str(root), str(cwd), event["session_id"], event["turn_id"],
@@ -161,7 +147,7 @@ def edit(event, root, cwd, git, data, project, projects):
                  event["tool_name"], event.get("tool_input"))
     if event["hook_event_name"] == "PreToolUse":
         try:
-            files = early_lint.capture(root, cwd, git, event, project, projects)
+            files = early_lint.capture(root, cwd, names, project, projects)
             hashes = early_lint.fingerprints(files)
         except (local.CheckError, local.SnapshotError, OSError, ValueError):
             # Report a failed baseline only if the corresponding edit completes.
@@ -184,7 +170,7 @@ def edit(event, root, cwd, git, data, project, projects):
     previous = json.loads(row[0])
     if previous is None:
         raise local.CheckError("Early baseline unavailable")
-    files = early_lint.capture(root, cwd, git, event, project, projects)
+    files = early_lint.capture(root, cwd, names, project, projects)
     findings = early_lint.check(root, project, data, files, previous)
     if findings is not None:
         record(data, event, "EarlyLintFinding" if findings else "EarlyLintClean")
@@ -201,9 +187,9 @@ def handle(event, data):
     args = event.get("tool_input")
     shell = event.get("tool_name") in {"Bash", "exec_command"} and isinstance(args, dict)
     command = args.get("command", args.get("cmd")) if shell else None
-    candidate = (name == "PreToolUse" and isinstance(command, str) and "commit" in command
-                 and next(commit_lint._commands(command), None) is not None)
-    if not candidate and name != "PostModelRequest" and not edit_intent(event):
+    candidate = list(commit_lint.commands(command)) if name == "PreToolUse" else []
+    names = early_lint.targets(event) if not candidate and name != "PostModelRequest" else []
+    if not candidate and name != "PostModelRequest" and not names:
         return {}
     if not os.path.lexists(data / "local_checks.json"):
         return {}
@@ -211,11 +197,10 @@ def handle(event, data):
         cwd = Path(event["cwd"]).resolve(strict=True)
         settings = _private_data(data, cwd)
         if candidate:
-            outcomes = []
-            refusal = commit_lint.guard(dict(args, command=command), cwd, data, git_scope,
-                                        observe=outcomes.append)
-            if outcomes or refusal:
-                record(data, event, outcomes[0] if outcomes else "CommitLintIncomplete")
+            work = args.get("workdir") or args.get("cwd") or "."
+            refusal, outcome = commit_lint.guard(candidate, work, cwd, data, git_scope)
+            if outcome:
+                record(data, event, outcome)
             return deny(refusal) if refusal else {}
         if shell and name != "PostModelRequest":
             cwd = (cwd / (args.get("workdir") or args.get("cwd") or ".")).resolve(strict=True)
@@ -230,7 +215,7 @@ def handle(event, data):
         if not project.get("early", True):
             return {}
         try:
-            return edit(event, root, cwd, git is not None, data, project, settings["projects"])
+            return edit(event, root, cwd, names, data, project, settings["projects"])
         except (local.CheckError, local.SnapshotError, OSError, sqlite3.Error, ValueError):
             if name == "PostToolUse":
                 record(data, event, "EarlyLintIncomplete")

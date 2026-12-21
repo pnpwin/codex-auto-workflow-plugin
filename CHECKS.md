@@ -79,11 +79,15 @@ package scopes.
 
 - `PreToolUse` records fingerprints before a supported edit. `PostToolUse`
   pairs the return with that edit and reports findings on changed files.
-  Named edits work in Git and Arc. For shell edits, discovery is best effort
-  and limited to Git changes. The hook never walks an Arc mount.
+  Named edits work in Git and Arc. Shell feedback is limited to direct
+  `printf` and `echo` redirections with one literal target. Ambiguous writes
+  receive no early feedback. The hook never scans the whole change set
+  to guess what a shell command edited.
 - Stage the intended changes separately. Use a plain `git commit -m "Fix rounding"`
   or `arc commit -m "Fix rounding"`. Even the first shell call gets a fresh
-  preflight. Git supplies staged blob IDs to `git cat-file --batch`. Arc
+  preflight. Keep the Git and Arc clients on absolute search paths outside
+  the checkout. Git reads local staged blob IDs via `git cat-file --batch`
+  with lazy fetching and transports disabled. Arc
   supplies names via `arc diff --cached --name-status --json` and content via
   `arc show :path`. The hook checks for changes to the candidate before returning.
 - A finding blocks the command and reports the file, line, rule and suggested

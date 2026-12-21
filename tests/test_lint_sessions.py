@@ -115,6 +115,37 @@ class LocalHooks(LintCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.counts(), {"EarlyLintFinding": 1})
 
+    def test_shell_edits_in_one_tree_report_only_their_own_files(self):
+        def shell(when, session, command):
+            return self.send(when, session_id=session, tool_name="Bash", tool_input={"command": command})
+
+        edits = {"a": "printf 'import os\\n' > a.py", "b": 'echo "import os" > b.py'}
+        for session, command in edits.items():
+            self.assertEqual(shell("PreToolUse", session, command), {})
+        for filename in ("a.py", "b.py"):
+            (self.root / filename).write_text("import os\n")
+        for session, command in reversed(list(edits.items())):
+            feedback = str(shell("PostToolUse", session, command))
+            self.assertIn(session + ".py:1: F401", feedback)
+            self.assertNotIn(("a" if session == "b" else "b") + ".py", feedback)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.counts(), {"EarlyLintFinding": 2})
+
+    def test_ambiguous_edits_do_not_scan_neighbouring_changes(self):
+        for command in ("printf text > $name.py", "echo x > a.py && echo y > b.py", "echo '> a.py'",
+                        "python -c 'p.write_text(data)'", "echo x > *.py"):
+            call = dict(tool_name="Bash", tool_input={"command": command}, tool_use_id=command)
+            self.assertEqual(self.send("PreToolUse", **call), {})
+            (self.root / "someone-else.py").write_text(f"import os\n# {command}\n")
+            self.assertEqual(self.send("PostToolUse", **call), {})
+        self.assertEqual(self.calls(), [])
+
+    def test_bad_workdir_outside_project_cannot_create_receipts(self):
+        for command, workdir in (("git commit", "absent"), ("git -C absent commit", ".")):
+            self.send("PreToolUse", cwd=str(self.base), tool_name="Bash",
+                      tool_input={"workdir": workdir, "command": command})
+        self.assertFalse(self.db.exists())
+
     def test_edit_cannot_lint_a_nested_worktree_or_a_different_project(self):
         for subdir in ("nested", "second"):
             folder = self.root / subdir

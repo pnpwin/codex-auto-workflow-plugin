@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 import time
 
+from commit_lint import SHELL_PART
 import local_checks as local
 
 
@@ -19,41 +21,50 @@ def scope(cwd, git_root, data, settings=None):
     return None
 
 
-def _names(root, cwd, event, git):
-    args = event.get("tool_input")
-    paths = []
+def targets(event):
+    """Only paths attributable to this tool call. Never scan other sessions' edits."""
+    tool, args = event.get("tool_name"), event.get("tool_input")
+    if tool in {"Bash", "exec_command"} and isinstance(args, dict):
+        command = args.get("command", args.get("cmd"))
+        if not isinstance(command, str) or ">" not in command:
+            return []
+        parts = [m for m in SHELL_PART.finditer(command.strip()) if m[1]]
+        if len(parts) != 1 or parts[0][1] not in {">", ">>"}:
+            return []
+        try:
+            head = shlex.split(command.strip()[:parts[0].start()])
+            tail = shlex.split(command.strip()[parts[0].end():])
+        except ValueError:
+            return []
+        if head and head[0] in ("printf", "echo") and len(tail) == 1 and re.fullmatch(r"[\w ./+-]+", tail[0]):
+            return tail
+        return []
+    if tool not in {"apply_patch", "Edit", "Write", "MultiEdit"}:
+        return []
     if isinstance(args, dict):
-        target = args.get("file_path") or args.get("path")
-        if isinstance(target, str):
-            paths.append(target)
-        if event.get("tool_name") == "apply_patch":
-            args = args.get("patch") or args.get("input") or args.get("command")
-    if event.get("tool_name") == "apply_patch" and isinstance(args, str):
-        paths.extend(re.findall(r"^\*\*\* (?:Add File|Update File|Move to): (.+)$", args, re.M))
-    if paths:
-        for name in paths:
-            candidate = cwd / name
-            if (candidate.is_relative_to(root) and ".." not in candidate.parts
-                    and not any(p.casefold() == ".git" for p in candidate.parts)):
-                yield candidate.relative_to(root).as_posix()
-    elif git:
-        # A shell edit need not name one path. Limit discovery to the change
-        # set and compare before/after hashes. Never enumerate an Arc mount.
-        for args in (("ls-files", "-z", "--modified", "--others", "--exclude-standard"),
-                     ("diff", "--cached", "--no-renames", "--no-ext-diff",
-                      "--no-textconv", "--name-only", "-z")):
-            yield from (path.decode() for path in local._paths(local._git(root, *args, timeout=3)))
+        path = args.get("file_path") or args.get("path")
+        if isinstance(path, str):
+            return [path]
+        args = args.get("patch") or args.get("input") or args.get("command")
+    if tool == "apply_patch" and isinstance(args, str):
+        return re.findall(r"^\*\*\* (?:Add File|Update File|Move to): (.+)$", args, re.M)
+    return []
 
 
-def capture(root, cwd, git, event, project, projects):
+def capture(root, cwd, names, project, projects):
     paths = set()
-    for path in _names(root, cwd, event, git):
+    for name in names:
+        candidate = cwd / name
+        if not candidate.is_relative_to(root) or ".." in candidate.parts:
+            continue
+        path = candidate.relative_to(root)
+        if any(part.casefold() == ".git" for part in path.parts):
+            continue
         if not local.applies(project, path, early=True):
             continue
-        # A parent project must not supply policy for a nested configured root.
-        if any(str(p) in projects for p in (root / path).parents if p != root and p.is_relative_to(root)):
+        if any(str(p) in projects for p in candidate.parents if p != root and p.is_relative_to(root)):
             continue
-        paths.add(path)
+        paths.add(path.as_posix())
     return local.read_sources(root, paths)
 
 

@@ -88,6 +88,23 @@ class LintCase(unittest.TestCase):
 
 
 class CommitTests(LintCase):
+    def test_preflight_uses_local_objects_and_an_external_vcs(self):
+        environment = checks.local.git_environment()
+        self.assertEqual(environment["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(environment["GIT_ALLOW_PROTOCOL"], "")
+        for name in ("git", "arc"):
+            with self.subTest(name=name):
+                tool = self.root / name
+                tool.write_text("test data")
+                tool.chmod(0o700)
+                with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.defpath):
+                    with self.assertRaises(checks.local.CheckError):
+                        checks.local.vcs_executable(name, self.root)
+                tool.unlink()
+                with patch.dict(os.environ, PATH="." + os.pathsep + os.defpath):
+                    with self.assertRaises(checks.local.CheckError):
+                        checks.local.vcs_executable(name, self.root)
+
     def test_bad_index_clean_disk_first_commit_then_retry(self):
         f = self.stage("import os\n")
         f.write_text("answer = 42\n")

@@ -17,6 +17,7 @@ CANDIDATE = "Commit candidate is ambiguous. "
 INDEX = "Commit index unavailable or incomplete. Check the repository and staged files, then retry."
 CHANGED = "Commit index or lint configuration changed during lint. Retry on a stable candidate."
 ENVIRONMENT = "Commit lint environment unavailable. Check the selected tools and config, then retry."
+INCOMPLETE = "CommitLintIncomplete"
 MAX_ARC_BYTES = 16 * 1024 * 1024
 
 
@@ -39,7 +40,7 @@ def _plain(args):
 SHELL_PART = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|([;&|()<>\n]+)|[$`]""", re.DOTALL)
 
 
-def _commands(command):
+def commands(command):
     """Yield the VCS, directory and an optional fixed reason. Never echo the command."""
     if not isinstance(command, str) or "commit" not in command:
         return
@@ -109,10 +110,11 @@ def _remaining(deadline):
     return min(remaining, 10)
 
 
-def _arc(root, deadline, *args):
+def _arc(root, deadline, *args, cwd=None):
     # Bound a single VCS response. A huge index listing or blob is an
     # incomplete check, not a reason to run the hook out of memory.
-    with subprocess.Popen(["arc", *args], cwd=root, stdin=subprocess.DEVNULL,
+    command = [local.vcs_executable("arc", root), *args]
+    with subprocess.Popen(command, cwd=cwd or root, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
             output = bytearray()
@@ -208,7 +210,7 @@ def _send_oid(fd, key, deadline):
 
 def _git_blobs(root, files, deadline):
     """One bounded reader per commit. Send only a validated object ID at a time."""
-    command = ["git", "-c", "core.fsmonitor=false", "-C", str(root), "cat-file", "--batch"]
+    command = local.git_command(root, "cat-file", "--batch")
     sources = {}
     remaining = local.MAX_INPUT_BYTES
     with subprocess.Popen(command, env=local.git_environment(), stdin=subprocess.PIPE,
@@ -279,17 +281,17 @@ def _config_matches(root, vcs, data, settings, deadline):
     return True
 
 
-def _check(root, vcs, data, project, deadline, observe=None):
+def _check(root, vcs, data, project, deadline):
     listing = _git_files if vcs == "git" else _arc_files
     files = listing(root, deadline, project)
     if not files:
-        return None
+        return None, None
     active = local.selected(project, files)
     settings = local.ruff_settings(root, active)
     identity = local.lint_identity(root, active, settings)
     if (local.project_settings(root, data) != project
             or not _config_matches(root, vcs, data, settings, deadline)):
-        return CHANGED
+        return CHANGED, INCOMPLETE
     if vcs == "git":
         sources = _git_blobs(root, files, deadline)
     else:
@@ -299,32 +301,27 @@ def _check(root, vcs, data, project, deadline, observe=None):
             source = _arc(root, deadline, "show", ":" + path)
             remaining -= len(source)
             if remaining < 0:
-                return INDEX
+                return INDEX, INCOMPLETE
             sources[path] = source
     diagnostics = local.check_sources(root, active, settings, sources, deadline=deadline, ruff_timeout=10)
     if files != listing(root, deadline, project):
-        return CHANGED
+        return CHANGED, INCOMPLETE
     # Arc name-status does not contain immutable blob IDs.
     if vcs == "arc":
         for path, source in sources.items():
             if _arc(root, deadline, "show", ":" + path) != source:
-                return CHANGED
+                return CHANGED, INCOMPLETE
     if (local.project_settings(root, data) != project
             or identity != local.lint_identity(root, active, local.ruff_settings(root, active))
             or not _config_matches(root, vcs, data, settings, deadline)):
-        return CHANGED
-    if observe:
-        observe("CommitLintFinding" if diagnostics else "CommitLintClean")
-    if diagnostics:
-        tools = "project lint" if active.get("linters") else "Ruff"
-        hint = local.linters.diagnostic_hint(diagnostics)
-        if hint:
-            return (f"Commit blocked by {tools}. " + hint
-                    + "Recheck, stage only the intended changes, then retry the commit.\n"
-                    + "\n".join(diagnostics))
-        return (f"Commit blocked by {tools}. Fix and stage the affected files, then retry.\n"
-                + "\n".join(diagnostics))
-    return None
+        return CHANGED, INCOMPLETE
+    if not diagnostics:
+        return None, "CommitLintClean"
+    tools = "project lint" if active.get("linters") else "Ruff"
+    hint = local.linters.diagnostic_hint(diagnostics)
+    advice = (hint + "Recheck, stage only the intended changes, then retry the commit."
+              if hint else "Fix and stage the affected files, then retry.")
+    return f"Commit blocked by {tools}. {advice}\n" + "\n".join(diagnostics), "CommitLintFinding"
 
 
 def _project(vcs, target, data, git_scope):
@@ -338,40 +335,38 @@ def _project(vcs, target, data, git_scope):
                  if local.has_lint(local.project_settings(p, data))), None)
 
 
-def guard(tool_input, cwd, data, git_scope, *, observe=None):
-    """Return a refusal or defer to native permissions."""
-    if not isinstance(tool_input, dict) or not os.path.lexists(data / "local_checks.json"):
-        return None
-    # Leave headroom for the hook's own bookkeeping within its 30 s limit.
+def guard(candidates, work, cwd, data, git_scope):
+    """Return a refusal and a local outcome, only counting known projects."""
     deadline = time.monotonic() + 18
+    root = None
+    if not isinstance(work, str):
+        return CANDIDATE + "Provide a working directory as a path.", None
     try:
-        for vcs, directory, issue in _commands(tool_input.get("command")):
-            work = tool_input.get("workdir") or tool_input.get("cwd") or "."
-            if not isinstance(work, str):
-                return CANDIDATE + "Provide a working directory as a path."
-            base = (cwd / work).resolve(strict=True)
+        base = (cwd / work).resolve(strict=True)
+        for vcs, directory, issue in candidates:
             target = (base / directory).resolve(strict=True)
             root = _project(vcs, target, data, git_scope)
             if issue is not None and (root or _project(vcs, base, data, git_scope)):
-                return (CANDIDATE + issue + " Only for an intended full staged commit, "
-                        f"verify the index and run {vcs} commit -m alone with a literal message.")
+                reason = (CANDIDATE + issue + " Only for an intended full staged commit, "
+                          f"verify the index and run {vcs} commit -m alone with a literal message.")
+                return reason, INCOMPLETE
             if root is None:
                 continue
             if not target.is_dir():
-                return CANDIDATE + "The selected working directory is not a directory."
+                return CANDIDATE + "The selected working directory is not a directory.", INCOMPLETE
             if vcs == "arc":
-                actual = Path(_arc(target, deadline, "root").decode().rstrip("\n"))
+                actual = Path(_arc(root, deadline, "root", cwd=target).decode().rstrip("\n"))
                 if not actual.is_absolute() or actual.resolve(strict=True) != root:
-                    return INDEX
+                    return INDEX, INCOMPLETE
             elif any(k in os.environ for k in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE",
                                              "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")):
-                return CANDIDATE + "Git environment overrides may select a different index or worktree."
+                return CANDIDATE + "Git environment overrides may select a different index or worktree.", INCOMPLETE
             project = local.project_settings(root, data)
             if not local.has_lint(project):
-                return CHANGED
-            return _check(root, vcs, data, project, deadline, observe)
+                return CHANGED, INCOMPLETE
+            return _check(root, vcs, data, project, deadline)
     except (local.CheckError, FileNotFoundError, PermissionError):
-        return ENVIRONMENT
+        return ENVIRONMENT, INCOMPLETE if root else None
     except (local.SnapshotError, OSError, subprocess.SubprocessError, ValueError):
-        return INDEX
-    return None
+        return INDEX, INCOMPLETE if root else None
+    return None, None

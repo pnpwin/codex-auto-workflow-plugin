@@ -37,18 +37,37 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 
 
+def vcs_executable(name: str, root: Path) -> str:
+    """Resolve the selected client before changing cwd. Never substitute another client."""
+    for directory in os.get_exec_path():
+        if not Path(directory).is_absolute():
+            raise CheckError("VCS requires absolute search paths")
+        binary = Path(directory) / name
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            continue
+        target = binary.resolve(strict=True)
+        if binary.is_relative_to(root) or target.is_relative_to(root):
+            raise CheckError("VCS must be installed outside the project")
+        return str(target)
+    raise CheckError("VCS is not available")
+
+
+def git_command(root, *args):
+    return [vcs_executable("git", root), "-c", "core.fsmonitor=false", "-C", str(root), *args]
+
+
 def git_environment():
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-               GIT_TERMINAL_PROMPT="0")
+               GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     return env
 
 
-def _git(root: Path, *args: str, allow_missing: bool = False, timeout: float = 10) -> bytes:
+def _git(root: Path, *args: str, timeout: float = 10) -> bytes:
     try:
         result = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+            git_command(root, *args),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=timeout,
