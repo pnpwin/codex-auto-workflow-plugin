@@ -31,12 +31,12 @@ def main():
                 CREATE TABLE IF NOT EXISTS usage(
                     task TEXT, agent TEXT, attempt TEXT, model TEXT,
                     input_tokens INTEGER, cached_tokens INTEGER, output_tokens INTEGER,
-                    duration_ms INTEGER, identified INTEGER,
+                    duration_ms INTEGER, identified INTEGER, status TEXT,
                     PRIMARY KEY(task, agent, attempt)
                 )
             """)
             db.execute(
-                "INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)", tuple(usage.values()),
+                "INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'completed')", tuple(usage.values()),
             )
             db.commit()
         reply["checks_task_ids"] = [usage["task"], usage["task"]]

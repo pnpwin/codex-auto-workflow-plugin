@@ -71,6 +71,46 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(Decimal(arm["cost"]), Decimal("0.00073"))
         self.assertIsNone(arm["cost_per_accepted"])
 
+    def test_conflicting_usage_is_excluded_and_cannot_be_restored(self):
+        from benchmark.run import known_sum, model_cost, observations, record_usage, strict_sum
+        from test_checks import workflow
+
+        clean = {"task": "t", "agent": "a", "attempt": "1", "model": "m",
+                 "input_tokens": 100, "cached_tokens": 20, "output_tokens": 10,
+                 "duration_ms": 4}
+        other = {**clean, "attempt": "2", "input_tokens": 50}
+        conflict = {**clean, "status": "conflict"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "data").mkdir()
+            with closing(sqlite3.connect(root / "data/checks.sqlite3")) as db:
+                db.executescript(workflow.SCHEMA)
+                db.executemany(
+                    "INSERT INTO usage (task, agent, attempt, model, input_tokens, cached_tokens, "
+                    "output_tokens, duration_ms, identified, status) VALUES "
+                    "(:task, :agent, :attempt, :model, :input_tokens, :cached_tokens, "
+                    ":output_tokens, :duration_ms, 1, :status)",
+                    (conflict, {**other, "status": "completed"}),
+                )
+                db.commit()
+            imported = observations({"checks_task_ids": ["t"]}, root / "plugin")
+        self.assertEqual(len(imported), 2)
+        for rows in (imported, [conflict, other]):
+            events = {}
+            self.assertFalse(record_usage(events, rows, True))
+            self.assertIsNone(strict_sum(e.get("input_tokens") for e in events.values()))
+            self.assertEqual(known_sum(e.get("input_tokens") for e in events.values()), 50)
+            prices = {"m": (Decimal(1), Decimal(1), Decimal(1))}
+            costs = [model_cost(e, prices) for e in events.values()]
+            self.assertIsNone(strict_sum(costs))
+            self.assertEqual(sum(c for c in costs if c is not None), Decimal("0.00006"))
+        events = {}
+        self.assertTrue(record_usage(events, [clean, other], True))
+        self.assertFalse(record_usage(events, [conflict], True))
+        self.assertFalse(record_usage(events, [clean], True))
+        self.assertEqual(events[("t", "a", "1")], {})
+        self.assertEqual(known_sum(e.get("input_tokens") for e in events.values()), 50)
+
     def test_isolation_and_failed_trials_count_in_cost_per_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             spec_dir = Path(directory)

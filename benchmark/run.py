@@ -185,7 +185,7 @@ def observations(reply, plugin_data):
             for task_id in sorted(set(task_ids)):
                 received = conn.execute(
                     "SELECT task, agent, attempt, model, input_tokens, cached_tokens, "
-                    "output_tokens, duration_ms, identified FROM usage WHERE task = ?", (task_id,),
+                    "output_tokens, duration_ms, identified, status FROM usage WHERE task = ?", (task_id,),
                 ).fetchall()
                 if not received:
                     return []
@@ -201,6 +201,8 @@ def normalized_usage(row):
         isinstance(row.get(field), str) and row[field] for field in fields
     ):
         return None
+    if row.get("status") == "conflict":
+        return tuple(row[field] for field in fields), None
     if row.get("identified", 1) != 1:
         return None
     model = row.get("model")
@@ -223,7 +225,9 @@ def record_usage(events, observations_, declared_complete):
             valid = False
             continue
         key, value = event
-        if key in events and events[key] != value:
+        # A late conflict invalidates any earlier counters. Keep the key
+        # empty so replaying a stale, clean snapshot cannot restore them.
+        if value is None or (key in events and events[key] != value):
             events[key] = {}
             valid = False
         else:
