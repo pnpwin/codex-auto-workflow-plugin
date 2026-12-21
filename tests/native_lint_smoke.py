@@ -28,6 +28,10 @@ def main():
         env.update(
             PYTHONNOUSERSITE="1",
             GIT_CONFIG_GLOBAL="/dev/null",
+            # Match the scoped Git configuration supplied to hooks by Desktop.
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0="credential.https://example.invalid.helper",
+            GIT_CONFIG_VALUE_0="",
             GIT_CEILING_DIRECTORIES=str(base),
             HTTP_PROXY="http://127.0.0.1:1",
             HTTPS_PROXY="http://127.0.0.1:1",

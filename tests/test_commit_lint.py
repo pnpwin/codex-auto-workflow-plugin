@@ -250,6 +250,48 @@ class CommitTests(LintCase):
             self.denied(self.pre(), "candidate")
         self.assertFalse(self.calls())
 
+    def test_scoped_transport_config_preserves_the_index_check(self):
+        # Desktop supplies two sets of transport settings, including an empty helper.
+        config = {"GIT_CONFIG_COUNT": "10"}
+        keys = ("credential.{}.helper", "credential.{}.helper", "credential.{}.useHttpPath",
+                "http.{}.proactiveAuth", "http.{}.followRedirects")
+        for i in range(10):
+            scope = f"https://host{i // 5}.example.invalid"
+            config[f"GIT_CONFIG_KEY_{i}"] = keys[i % 5].format(scope)
+            config[f"GIT_CONFIG_VALUE_{i}"] = ("", "fixture", "true", "basic", "false")[i % 5]
+        f = self.stage("import os\n")
+        f.write_text("answer = 42\n")
+        with patch.dict(os.environ, config):
+            self.denied(self.pre(), "target.py:1: F401")
+            self.assertFalse(set(config) & checks.local.git_environment().keys())
+        self.stage("answer = 42\n").write_text("import os\n")
+        with patch.dict(os.environ, config):
+            self.assertEqual(self.pre(), {})
+            for name in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+                         "GIT_CONFIG_PARAMETERS"):
+                with self.subTest(name=name), patch.dict(os.environ, {name: "other"}):
+                    self.denied(self.pre(), "candidate")
+        self.assertEqual([body for _, body in self.calls()], ["import os\n", "answer = 42\n"])
+
+    def test_unknown_or_incomplete_git_config_stops_before_lint(self):
+        self.stage("answer = 42\n")
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="0"):
+            self.assertEqual(self.pre(), {})
+        pair = dict(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="credential.example.helper",
+                    GIT_CONFIG_VALUE_0="private-placeholder")
+        for bad in ({"GIT_CONFIG_COUNT": "-1"}, {"GIT_CONFIG_COUNT": "many"},
+                    {"GIT_CONFIG_COUNT": "2"}, {"GIT_CONFIG_COUNT": "0"},
+                    {"GIT_CONFIG_KEY_0": "core.worktree"}, {"GIT_CONFIG_KEY_0": "http.example.proxy"},
+                    {"GIT_CONFIG_KEY_0": "credential.helper"}, {"GIT_CONFIG_KEY_0": "http..followRedirects"},
+                    {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "core.bare", "GIT_CONFIG_VALUE_1": "true"}):
+            with self.subTest(bad=bad), patch.dict(os.environ, pair | bad):
+                reason = self.denied(self.pre(), "candidate")
+                self.assertNotIn("private-placeholder", reason)
+        with patch.dict(os.environ, pair):
+            del os.environ["GIT_CONFIG_VALUE_0"]
+            self.denied(self.pre(), "candidate")
+        self.assertEqual(len(self.calls()), 1)
+
     def test_timeout_and_binary_change_hold_commit(self):
         self.stage("x = 1\n")
         original = subprocess.run

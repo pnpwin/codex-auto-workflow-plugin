@@ -94,6 +94,11 @@ package scopes.
   action. Fix and restage the affected files before retrying. Tool failures,
   invalid configuration, timeouts and unstable or unreadable indexes also stop
   the commit. Resolve the reported environment or index problem first.
+- Desktop can supply scoped HTTP transport settings via `GIT_CONFIG_COUNT`.
+  Checks recognizes only the scoped credential helper, useHttpPath, proactiveAuth
+  and followRedirects options. It strips inherited Git settings from preflight
+  subprocesses. Incomplete pairs, unknown options, explicit index or worktree
+  overrides and inline configuration still stop the commit.
 - Recognized ambiguous commands, such as a combined stage and commit,
   `--amend`, `-a`, alternate indexes and path selection, are refused in
   configured projects. The staging limit is 16 MiB and the preflight has an

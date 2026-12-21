@@ -335,6 +335,28 @@ def _project(vcs, target, data, git_scope):
                  if local.has_lint(local.project_settings(p, data))), None)
 
 
+# Desktop supplies scoped HTTP options to hooks. These cannot select a different
+# index. The preflight still removes all inherited Git settings before running Git.
+_TRANSPORT_KEY = re.compile(
+    r"(?:credential\.\S+\.(?:helper|usehttppath)|http\.\S+\.(?:proactiveauth|followredirects))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _git_overrides_candidate():
+    if any(name in os.environ for name in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE",
+                                           "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS")):
+        return True
+    # Bound the scan by the actual environment, never by an untrusted count.
+    entries = sum(k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) for k in os.environ)
+    count, leftover = divmod(entries, 2)
+    if leftover or os.environ.get("GIT_CONFIG_COUNT", "0") != str(count):
+        return True
+    return any(f"GIT_CONFIG_VALUE_{i}" not in os.environ
+               or not _TRANSPORT_KEY.fullmatch(os.environ.get(f"GIT_CONFIG_KEY_{i}", ""))
+               for i in range(count))
+
+
 def guard(candidates, work, cwd, data, git_scope):
     """Return a refusal and a local outcome, only counting known projects."""
     deadline = time.monotonic() + 18
@@ -358,8 +380,7 @@ def guard(candidates, work, cwd, data, git_scope):
                 actual = Path(_arc(root, deadline, "root", cwd=target).decode().rstrip("\n"))
                 if not actual.is_absolute() or actual.resolve(strict=True) != root:
                     return INDEX, None
-            elif any(k in os.environ for k in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE",
-                                             "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")):
+            elif _git_overrides_candidate():
                 return CANDIDATE + "Git environment overrides may select a different index or worktree.", INCOMPLETE
             project = local.project_settings(root, data)
             if not local.has_lint(project):
