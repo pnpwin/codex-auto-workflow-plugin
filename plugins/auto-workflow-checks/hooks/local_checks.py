@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -57,6 +58,53 @@ def boundary(cwd):
     return None, None
 
 
+_NPM_SCRIPTS = {
+    "pyright": "pyright/index.js",
+    "eslint": "eslint/bin/eslint.js",
+    "biome": "@biomejs/biome/bin/biome",
+}
+
+
+def _manager_tool(binary, target, tool):
+    """Allow a named linter only inside its standard Git-installed release."""
+    home = Path.home().resolve()
+    if tool in ("ruff", "flake8", "black", "isort", "mypy"):
+        manager = home / ".pyenv"
+        versions = manager / "versions"
+        version = r"[0-9]+\.[0-9]+\.[0-9]+t?"
+    elif tool == "node" or tool in _NPM_SCRIPTS:
+        manager = home / ".nvm"
+        versions = manager / "versions/node"
+        version = r"v[0-9]+\.[0-9]+\.[0-9]+"
+    else:
+        return False
+    if not binary.is_relative_to(versions):
+        return False
+    parts = binary.relative_to(versions).parts
+    if not parts or not re.fullmatch(version, parts[0]):
+        return False
+    release = versions / parts[0]
+    entry = release / "bin" / tool
+    if binary != entry or target != entry:
+        if tool not in _NPM_SCRIPTS:
+            return False
+        # A global npm launcher points directly to its own script in this release.
+        script = release / "lib/node_modules" / _NPM_SCRIPTS[tool]
+        if target != script or binary not in (entry, script):
+            return False
+        if binary == entry and os.readlink(entry) not in (str(script), os.path.relpath(script, entry.parent)):
+            return False
+    for directory in {binary.parent, target.parent}:
+        if boundary(directory) != (manager, "git"):
+            return False
+        while directory != home:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                return False
+            directory = directory.parent
+    return True
+
+
 def installed_directory(directory):
     info = directory.stat()
     if info.st_uid not in (0, os.getuid()) or info.st_mode & stat.S_IWOTH:
@@ -72,15 +120,19 @@ def installed_directory(directory):
                  or directory.is_relative_to(owner / "Caskroom")))
 
 
-def installed_tool(binary, root, *, executable=True):
+def installed_tool(binary, root, *, executable=True, lint_tool=None):
     target = binary.resolve(strict=True)
     if (not binary.is_absolute() or ".." in binary.parts or binary.is_relative_to(root)
             or target.is_relative_to(root) or (executable and not os.access(target, os.X_OK))):
         return False
     info = target.stat()
-    return (stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid())
-            and not info.st_mode & 0o6022
-            and all(installed_directory(p) for p in {binary.parent.resolve(), target.parent}))
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o6022:
+        return False
+    directory = binary.parent.resolve(strict=True)
+    if directory.is_relative_to(root):
+        return False
+    return (all(installed_directory(p) for p in {directory, target.parent})
+            or (lint_tool is not None and _manager_tool(binary, target, lint_tool)))
 
 
 def vcs_executable(name: str, root: Path) -> str:
@@ -254,7 +306,7 @@ def ruff_settings(root: Path, project: dict) -> tuple[Path, Path | None] | None:
     if config is not None and (not isinstance(config, str) or not Path(config).is_absolute()):
         raise CheckError("configure an absolute Ruff configuration file")
     binary = Path(executable)
-    if not installed_tool(binary, root):
+    if not installed_tool(binary, root, lint_tool="ruff"):
         raise CheckError("Ruff must be installed outside the configured worktree")
     if config is None:
         return binary.resolve(), None

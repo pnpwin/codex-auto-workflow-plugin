@@ -84,7 +84,7 @@ def _binary(root: Path, value: str, name: str) -> tuple[Path, tuple]:
     try:
         binary = path.resolve(strict=True)
         info = binary.stat()
-        trusted = installed_tool(path, root, executable=name != "pyright")
+        trusted = installed_tool(path, root, executable=name != "pyright", lint_tool=name)
     except (OSError, RuntimeError) as exc:
         raise LintError(f"{name} executable is unavailable") from exc
     if not trusted:

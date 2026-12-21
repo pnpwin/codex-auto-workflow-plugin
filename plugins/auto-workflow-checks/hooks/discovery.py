@@ -269,7 +269,7 @@ def program(name, root, data, *, external_only=False, generations=None):
     for directory in directories:
         candidate = directory / name
         try:
-            if candidate.is_file() and local.installed_tool(candidate, root):
+            if candidate.is_file() and local.installed_tool(candidate, root, lint_tool=name):
                 return str(candidate)
         except (OSError, RuntimeError):
             continue

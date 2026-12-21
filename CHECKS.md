@@ -97,8 +97,12 @@ With no managed generation it looks under `PLUGIN_DATA/tools/bin`, the legacy
 private Ruff installation, and absolute PATH entries outside the project.
 Arc formatting always requires its private generation. A stale dependency lock
 or an incomplete update cannot grant a clean result using older tools.
-The automatic path skips binaries in project checkouts. Use trusted host
-installations, including Flake8 extensions. Node is needed for npm Pyright,
+The automatic path skips binaries in project checkouts. Git installations
+of Homebrew, pyenv and nvm can also provide host tools. For pyenv and nvm,
+use the actual versioned bin directories under `~/.pyenv/versions`
+and `~/.nvm/versions/node`. Checks accepts standard release paths and the
+supported npm launchers. It skips manager shims and nested checkouts.
+Use trusted host installations, including Flake8 extensions. Node is needed for npm Pyright,
 ESLint and the npm Biome wrapper. Arc requires an installed Arc client and
 native ya. A symlinked Arcadia launcher can identify an existing native ya
 cache entry. Checks never executes the checkout's launcher or installs project

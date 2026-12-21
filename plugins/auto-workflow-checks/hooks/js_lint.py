@@ -142,7 +142,7 @@ def _executable(root, path, tool):
     hint = f"{tool} executable is unavailable outside the checked project."
     try:
         candidate = Path(path)
-        if not local_checks.installed_tool(candidate, root):
+        if not local_checks.installed_tool(candidate, root, lint_tool=tool):
             raise ValueError
         resolved = candidate.resolve(strict=True)
     except (OSError, ValueError, RuntimeError) as exc:

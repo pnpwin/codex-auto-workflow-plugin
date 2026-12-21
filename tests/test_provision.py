@@ -76,6 +76,81 @@ class ToolSetupTests(unittest.TestCase):
                              "tool_input": {"path": "example.py"}})
         self.assertEqual(self.created, [])
 
+    def test_git_installed_pyenv_and_nvm_supply_tools_without_download(self):
+        home = self.base / "home"
+        python = home / ".pyenv/versions/3.14.4/bin"
+        node = home / ".nvm/versions/node/v24.15.0/bin"
+        for manager in (".pyenv", ".nvm"):
+            (home / manager / ".git").mkdir(parents=True)
+        self.binaries(python, provision.GROUPS["python"])
+        self.binaries(node, ["node"])
+        for name, script in (("pyright", "pyright/index.js"), ("eslint", "eslint/bin/eslint.js"),
+                             ("biome", "@biomejs/biome/bin/biome")):
+            target = node.parent / "lib/node_modules" / script
+            self.binaries(target.parent, [target.name])
+            (node / name).symlink_to(os.path.relpath(target, node))
+        with patch.dict(os.environ, HOME=str(home), PATH=os.pathsep.join(map(str, (python, node)))):
+            self.assertEqual(self.start(), {})
+            self.assertEqual(self.created, [])
+            for name in ("black", "isort", "node", "pyright", "eslint", "biome"):
+                with self.subTest(name=name):
+                    self.assertTrue(checks.discovery.program(name, self.root, self.data))
+            self.assertEqual(checks.local.ruff_settings(self.root, {"ruff": str(python / "ruff")}),
+                             (python / "ruff", None))
+            checks.local.linters.identity(self.root, {"linters": {
+                "mypy": {"executable": str(python / "mypy")},
+                "pyright": {"executable": str((node / "pyright").resolve()), "node": str(node / "node")},
+            }})
+
+    def test_manager_exception_is_scoped_to_trusted_versioned_tools(self):
+        home = self.base / "home"
+        manager = home / ".pyenv"
+        (manager / ".git").mkdir(parents=True)
+        real = manager / "versions/3.14.4/bin"
+        self.binaries(real, ["black", "git", "arc", "ya"])
+        with patch.dict(os.environ, HOME=str(home)):
+            self.assertTrue(checks.local.installed_tool(real / "black", self.root, lint_tool="black"))
+            for directory in (manager / "shims", manager / "plugins/versions/3.14.4/bin",
+                              home / "other/.pyenv/versions/3.14.4/bin"):
+                self.binaries(directory, ["black"])
+                if not directory.is_relative_to(manager):
+                    (home / "other/.pyenv/.git").mkdir()
+                self.assertFalse(checks.local.installed_tool(directory / "black", self.root, lint_tool="black"))
+            for name in ("git", "arc", "ya", "codex"):
+                (self.autopath / name).symlink_to(real / "black")
+                self.assertFalse(checks.local.installed_tool(self.autopath / name, self.root))
+            for name in ("git", "arc", "ya"):
+                self.assertFalse(checks.local.installed_tool(real / name, self.root))
+            self.assertFalse(checks.local.installed_tool(real / "black", manager, lint_tool="black"))
+            sibling = self.base / "sibling"
+            self.binaries(sibling, ["isort"])
+            (real / "isort").symlink_to(sibling / "isort")
+            self.assertFalse(checks.local.installed_tool(real / "isort", self.root, lint_tool="isort"))
+            (sibling / ".git").mkdir()
+            self.assertFalse(checks.local.installed_tool(real / "isort", self.root, lint_tool="isort"))
+            real.parent.chmod(0o777)
+            self.assertFalse(checks.local.installed_tool(real / "black", self.root, lint_tool="black"))
+            real.parent.chmod(0o700)
+            (real.parent / ".git").mkdir()
+            self.assertFalse(checks.local.installed_tool(real / "black", self.root, lint_tool="black"))
+
+    def test_nvm_requires_the_matching_git_release_and_npm_script(self):
+        manager = self.base / "home/.nvm"
+        release = manager / "versions/node/v24.15.0"
+        self.binaries(release / "bin", ["node"])
+        (manager / ".arc").mkdir()
+        (manager / ".arcadia.root").touch()
+        with patch.dict(os.environ, HOME=str(manager.parent)):
+            self.assertFalse(checks.local.installed_tool(release / "bin/node", self.root, lint_tool="node"))
+            (manager / ".git").mkdir()
+            entry = release / "bin/pyright"
+            for target in (release.parent / "v22.1.1/lib/node_modules/pyright/index.js",
+                           release / "lib/node_modules/eslint/bin/eslint.js"):
+                self.binaries(target.parent, [target.name])
+                entry.symlink_to(target)
+                self.assertFalse(checks.local.installed_tool(entry, self.root, lint_tool="pyright"))
+                entry.unlink()
+
     def test_parallel_sessions_publish_one_complete_installation(self):
         barrier = threading.Barrier(4)
 
