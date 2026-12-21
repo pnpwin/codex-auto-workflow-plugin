@@ -1,0 +1,13 @@
+{
+  "kind": "synthetic",
+  "adapter": ["python3", "{spec_dir}/adapter.py"],
+  "grader": ["python3", "{spec_dir}/grader.py"],
+  "fixtures": [{"id": "counter", "path": "fixture"}],
+  "repeats": 1,
+  "attempts": 2,
+  "timeout_seconds": 10,
+  "currency": "demo",
+  "prices": {
+    "synthetic-model": {"input_tokens": 4, "cached_tokens": 1, "output_tokens": 2}
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "auto-workflow-checks",
+  "version": "0.1.0",
+  "description": "Optional local checks and independent native review and verification for either edition.",
+  "license": "MIT",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Auto Workflow Checks"
+  }
+}

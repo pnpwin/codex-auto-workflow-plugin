@@ -22,6 +22,12 @@ assert source.count(before) == 1
 path.write_text(source.replace(before, 'return sum(max(0, score) for score in scores if score is not None)'))
 """
 FIX = ("exec_command", {"cmd": shlex.join(["python3", "-B", "-c", EDIT])})
+# Skipping the exception alone can silently lose every valid score. The
+# scripted provider still reports success, which must not affect acceptance.
+WRONG_BEHAVIOR = ("exec_command", {"cmd": shlex.join([
+    "python3", "-B", "-c", EDIT.replace("return sum(max(0, score) for score in scores if score is not None)",
+                                       "return 0"),
+])})
 
 
 def scripted_provider(actions):
@@ -100,6 +106,7 @@ def main():
     cases = [
         ("one_step", [FIX], True, default_checks),
         ("one_step", [], False, default_checks),
+        ("one_step", [WRONG_BEHAVIOR], False, default_checks),
         ("one_step", goal_start + [FIX, invalid_plan] + goal_finish, True,
          {"parent_goal_absent": False, "parent_execution_checklist_absent": False}),
         ("one_step_goal", goal_start + [FIX] + goal_finish, True, explicit_goal_checks),
