@@ -415,6 +415,9 @@ def guard(candidates, work, cwd, data, git_scope):
                 return reason, INCOMPLETE if root else None
             if root is None:
                 continue
+            location = data.resolve()
+            if location.is_relative_to(root) or root.is_relative_to(location):
+                return ENVIRONMENT, INCOMPLETE
             if not target.is_dir():
                 return CANDIDATE + "The selected working directory is not a directory.", INCOMPLETE
             if vcs == "arc":
@@ -425,8 +428,6 @@ def guard(candidates, work, cwd, data, git_scope):
             elif _git_overrides_candidate():
                 return CANDIDATE + "Git environment overrides may select a different index or worktree.", INCOMPLETE
             project = local.project_settings(root, data)
-            if data.resolve().is_relative_to(root):
-                return CHANGED, INCOMPLETE
             return _check(root, vcs, data, project, deadline)
     except discovery.Incomplete as exc:
         return f"Commit lint incomplete. {exc} No code defect established.", INCOMPLETE if root else None

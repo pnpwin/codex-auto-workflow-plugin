@@ -14,13 +14,53 @@ planning editions. With the marketplace registered, run
 codex plugin add auto-workflow-checks@auto-workflow-local
 ```
 
-Open a fresh Codex session and review the three commands in `/hooks`.
-Each uses `python3 -I -B "$PLUGIN_ROOT/hooks/checks.py"`. The hook requires
-Python 3.11+ for TOML discovery on a Unix-like system. Install the relevant
-lint executables once on the host. Checks never installs them during a hook.
-Use the private data directory Codex provides in `PLUGIN_DATA`. The usual
-location for this marketplace is
+Use Python 3.11.4+ with `venv` and `ensurepip` on macOS or Linux. Review the
+four Checks entries in `/hooks`. Each selects `python3` from Homebrew or
+standard system directories and runs `-I -B "$PLUGIN_ROOT/hooks/checks.py"`.
+This keeps project virtual environments out of hook startup. Start a new session after
+trusting them. Native `plugin add` installs the package. The first trusted
+`SessionStart` prepares missing tools before the first model request. After
+upgrading the marketplace and reinstalling Checks, review any changed hooks
+and start a new session. No per-project setup is needed.
+
+For a local checkout, the following command installs or updates the plugin
+and prepares the tools immediately. Run it at the root of the reviewed
+checkout. It leaves hook trust to the user and refuses to replace a different
+marketplace registration, including a pinned Git source.
+
+```sh
+python3 -I -B install_checks.py
+```
+
+### What activation installs
+
+Checks uses the private `managed` directory under the Codex-provided
+`PLUGIN_DATA`, usually
 `~/.codex/plugins/data/auto-workflow-checks-auto-workflow-local/`.
+It reuses a complete host tool family. If any member is missing it prepares
+the whole family privately to keep the runtime and dependencies together.
+
+- Python includes Ruff, Flake8, mypy, Black and isort. Installation uses
+  hash-locked wheels from PyPI, with no source builds.
+- JavaScript includes a checksum-verified Node distribution from nodejs.org
+  and locked Pyright, ESLint and Biome packages from registry.npmjs.org.
+  npm lifecycle scripts are disabled. The bundled Node download supports
+  x64 and arm64 macOS and glibc Linux.
+- Arc requires an existing Arc client, working mount and installed native
+  `ya`. On a recognized Arc installation, Checks asks that client for the
+  matching Ruff, Black, yoimports, clang-format and strictfmt resources.
+  This uses `ya tool --print-path` in an empty temporary root and a private
+  standalone cache, independent of the shared cache service.
+
+Activation needs network access to the relevant package sources on a cold
+start or when dependencies change. It uses no project install commands,
+modifies no global tools and does not change the working tree. Concurrent
+sessions share a setup lock. A new set becomes active only after validation.
+Older generations remain available to in-flight checks. Subsequent sessions
+reuse matching sets and repair missing executables. Failed setup reports
+the affected family and retries on a later startup or resume. An unavailable
+required check stops the commit. Neither editing a file nor committing it
+triggers package installation.
 
 ## Automatic selection
 
@@ -41,7 +81,7 @@ only an explicitly named nested worktree or command working directory is eligibl
 | `[tool.black]`, `.isort.cfg` or `[tool.isort]` | Black or isort in check mode | Same |
 | Static ESLint config, legacy JSON or `eslintConfig` | ESLint for JS/JSX | Same |
 | `biome.json` or `biome.jsonc` | Biome lint for JS/JSX/TS/TSX | Same |
-| No matching Python linter | Isolated Ruff defaults | Same |
+| No matching Python linter | Isolated Ruff with E4, E7, E9 and F | Same |
 | No JS linter for `.js`, `.mjs` or `.cjs` | Node syntax check using the nearest package type | Same |
 | Arc Python, Go and supported C/C++ paths | Native `ya style` | Same, with index bytes |
 
@@ -52,14 +92,17 @@ is only post-edit feedback. Unsupported file types do not generate clean receipt
 
 ### Tools and trust
 
-The hook looks for installed tools under `PLUGIN_DATA/tools/bin`, the legacy
+The hook uses one matching managed generation per family throughout a check.
+With no managed generation it looks under `PLUGIN_DATA/tools/bin`, the legacy
 private Ruff installation, and absolute PATH entries outside the project.
+Arc formatting always requires its private generation. A stale dependency lock
+or an incomplete update cannot grant a clean result using older tools.
 The automatic path skips binaries in project checkouts. Use trusted host
 installations, including Flake8 extensions. Node is needed for npm Pyright,
 ESLint and the npm Biome wrapper. Arc requires an installed Arc client and
 native ya. A symlinked Arcadia launcher can identify an existing native ya
-cache entry. Checks does not run the checkout's launcher, install dependencies
-or run npm scripts. A missing selected program names the missing tool in the
+cache entry. Checks never executes the checkout's launcher or installs project
+dependencies. A missing selected program names the missing tool in the
 diagnostic. It does not silently substitute different rules.
 
 - The adapters use a declarative subset. Flake8 supports code selection,
@@ -113,9 +156,9 @@ diagnostic. It does not silently substitute different rules.
   home, a copy of the supported style defaults, the relevant ancestor files
   and a limited set of style options from `ya.conf`. It receives the captured
   source over stdin. Checks compares the result byte for byte even when
-  the formatter returns zero. The installed ya tool cache is reused. On
+  the formatter returns zero. Checks uses the prepared native cache. On
   macOS the formatter runs under an additional policy blocking direct IP
-  traffic and direct writes to the shared tool cache. Other systems do not
+  traffic and direct writes to the selected tool cache. Other systems do not
   get this macOS policy. The native Arc client and its filesystem still
   require the usual working mount and may use their own caches and network.
 - Checks inspects each selected file in full. An existing violation outside
@@ -170,7 +213,12 @@ temporary profile, a scripted provider and a local Git fixture.
 python3 -B build.py --check
 python3 -B -m unittest discover -s tests -v
 python3 -B tests/native_lint_smoke.py --ruff /absolute/path/to/ruff
+python3 -B tests/native_lint_smoke.py --install-tools
 ```
+
+The last command exercises online setup with no preinstalled linters or
+Node on the temporary user's PATH. The `--ruff` smoke is offline and leaves
+the activation hook untrusted.
 
 For the optional installed-tool suites, `AWC_LINTER_TOOLS` points to a directory
 containing `py/bin/{ruff,flake8,mypy}` and `js/node_modules/.bin/pyright`.

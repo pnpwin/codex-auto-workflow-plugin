@@ -49,7 +49,7 @@ class ArcStyleTests(unittest.TestCase):
         # attach a second macOS profile. Real ya is exercised in a disposable mount.
         with patch.object(arc_style, "_launch_prefix", return_value=[]):
             return arc_style.check(self.root, str(self.binary), sources, rules=rules,
-                                   deadline=time.monotonic() + timeout)
+                                   deadline=time.monotonic() + timeout, cache=self.base / "tools")
 
     def test_native_ya_prefix_restricts_ip_in_both_directions(self):
         with patch.object(sys, "platform", "darwin"):

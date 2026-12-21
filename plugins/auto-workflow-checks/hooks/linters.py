@@ -296,8 +296,9 @@ def _read_findings(
                     raise ValueError
                 filename, line, column, code, message = match.groups()
                 findings.append(_finding(name, paths[filename], int(line), int(column), code, message))
-        elif name == "mypy" and status == 2:
-            # Mypy emits blocking syntax findings before its JSON reporter starts.
+        elif name == "mypy" and status == 2 and not stdout.lstrip().startswith("{"):
+            # Older mypy emits blocking findings before its JSON reporter
+            # starts. Current releases also use JSON for syntax errors.
             for record in stdout.splitlines():
                 match = re.fullmatch(r"(.+?):([0-9]+)(?::([0-9]+))?: error: (.+?) +\[([a-z-]+)\]", record)
                 if match is None:

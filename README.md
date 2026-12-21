@@ -10,7 +10,9 @@ and continuation.
 **[Auto Workflow Checks](CHECKS.md)** is an optional companion to either edition.
 It discovers project lint rules automatically, reports issues after named
 edits and checks staged content before a Git or Arc commit. No per-project
-registration is needed. Install the appropriate tools on the host.
+registration is needed. Checks prepares missing tools in its private data
+directory at the first trusted session after install or update. See
+[setup and network requirements](CHECKS.md#installation).
 
 ## Choose one variant
 

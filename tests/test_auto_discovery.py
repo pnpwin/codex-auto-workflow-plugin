@@ -429,6 +429,12 @@ class ActualDiscoveryTests(DefaultCase):
         self.envpath.start()
         self.addCleanup(self.envpath.stop)
 
+    def test_unconfigured_baseline_does_not_add_import_order_or_exception_style(self):
+        self.stage("import sys\nimport os\n\nprint(sys, os)\n")
+        self.assertEqual(self.pre(), {})
+        self.stage("[lint]\nselect=['I']\n", "ruff.toml")
+        self.denied(self.pre(), "I001")
+
     def test_real_different_sibling_rules_and_staged_versions(self):
         for name in ("strict", "loose"):
             (self.root / name).mkdir()

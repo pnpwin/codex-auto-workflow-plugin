@@ -179,6 +179,12 @@ class CommitTests(LintCase):
                 self.denied(self.pre(cmd), "candidate")
         self.assertFalse(self.calls())
 
+    def test_explicit_workdir_cannot_select_a_checkout_inside_profile_data(self):
+        nested = self.data / "inner"
+        (nested / ".git").mkdir(parents=True)
+        with patch.object(checks.commit_lint, "_check", side_effect=AssertionError):
+            self.denied(self.pre(workdir=str(nested)), "environment")
+
     def test_nested_directory_and_explicit_workdir(self):
         (self.root / "sub").mkdir()
         self.stage("import os\n")

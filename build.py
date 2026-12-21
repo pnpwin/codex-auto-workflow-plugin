@@ -6,7 +6,7 @@ if sys.argv[1:] not in ([], ["--check"]):
     raise SystemExit("usage: python3 build.py [--check]")
 CHECK = bool(sys.argv[1:])
 HOOK_EVENTS = ("UserPromptSubmit", "SubagentStart")
-CHECK_EVENTS = ("PreToolUse", "PostToolUse", "PostModelRequest")
+CHECK_EVENTS = ("SessionStart", "PreToolUse", "PostToolUse", "PostModelRequest")
 
 def emit(path, content):
     if CHECK:
@@ -23,18 +23,21 @@ entries = []
 for name, mode, label, about in [
     ("auto-workflow", "suggest", "Auto Workflow: Plan and TODO", "Native TODO; proposes Goals without preauthorizing creation."),
     ("auto-workflow-goals", "automatic", "Auto Workflow: Opt-in Automatic Goals", "Native TODO for multi-step work and automatic Goals for outcomes that need continuation."),
-    ("auto-workflow-checks", "checks", "Auto Workflow Checks", "Automatic post-edit diagnostics and staged Git and Arc lint checks using project rules."),
+    ("auto-workflow-checks", "checks", "Auto Workflow Checks", "Installs missing lint tools privately on first use. Checks edits and staged Git and Arc content using project rules."),
 ]:
     p = R / "plugins" / name
     checks = mode == "checks"
     put(p / ".codex-plugin/plugin.json", {
-        "name": name, "version": "0.2.0" if checks else "0.4.0", "description": about, "license": "MIT",
+        "name": name, "version": "0.3.0" if checks else "0.4.0", "description": about, "license": "MIT",
         "hooks": "./hooks/hooks.json", "interface": {"displayName": label},
     })
-    command = ('python3 -I -B "$PLUGIN_ROOT/hooks/checks.py"' if checks else
+    # Resolve Python independently of any project environment on PATH. Only
+    # the lookup uses this path. The hook keeps the user's installed tools.
+    command = ('"$(PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin command -v python3)" '
+               '-I -B "$PLUGIN_ROOT/hooks/checks.py"' if checks else
                f'python3 -I "$PLUGIN_ROOT/hooks/route.py" {mode}')
     put(p / "hooks/hooks.json", {"hooks": {event: [{"hooks": [{
-        "type": "command", "command": command, "timeout": 30 if checks else 3,
+        "type": "command", "command": command, "timeout": 180 if event == "SessionStart" else 30 if checks else 3,
     }]}] for event in (CHECK_EVENTS if checks else HOOK_EVENTS)}})
     # Checks ships its own source directly. Only the two planning editions
     # need copies of their common entry point in separate installations.

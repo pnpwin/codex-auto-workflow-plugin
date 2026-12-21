@@ -68,7 +68,8 @@ def installed_directory(directory):
         return True
     # Homebrew's prefix itself can be a Git checkout.
     return (owner in (Path("/opt/homebrew"), Path("/usr/local"))
-            and (directory == owner / "bin" or directory.is_relative_to(owner / "Cellar")))
+            and (directory == owner / "bin" or directory.is_relative_to(owner / "Cellar")
+                 or directory.is_relative_to(owner / "Caskroom")))
 
 
 def installed_tool(binary, root, *, executable=True):
@@ -328,7 +329,9 @@ def run_ruff(root, settings, files, *, source, timeout=15):
     from tempfile import TemporaryFile
 
     executable, config = settings
-    args = ["--config", str(config)] if config is not None else ["--isolated"]
+    # Keep the no-config baseline stable across Ruff releases. A project
+    # configuration owns the entire selection when present.
+    args = ["--config", str(config)] if config is not None else ["--isolated", "--select", "E4,E7,E9,F"]
     path, = files
     args += ["--no-respect-gitignore", "--stdin-filename", str(root / path), "-"]
     command = [

@@ -31,6 +31,7 @@ DEFAULTS = {
 }
 MAX_OUTPUT_GROWTH = 512 * 1024
 MAX_LAUNCHER_BYTES = 64 * 1024
+FORMATTERS = ("ruff", "black", "yoimports", "clang-format", "strictfmt")
 ANSI_COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 LAUNCHER_MAP = re.compile(rb"^PLATFORM_MAP\s*=\s*(\{.*?^\})", re.MULTILINE | re.DOTALL)
 NATIVE_HEADERS = {
@@ -74,7 +75,9 @@ def _relative(value):
 
 def _ya_config(raw):
     """Copy the two declarative style switches only, never host or command settings."""
-    result = "tools_cache = true\ntools_cache_master = true\n[style]\n"
+    # Service mode can wait for a daemon that is unavailable to the hook.
+    # Use ya's standalone cache layout for both activation and formatting.
+    result = "tools_cache = false\ntools_cache_master = false\n[style]\n"
     if raw:
         import tomllib
         style = tomllib.loads(raw.decode()).get("style", {})
@@ -251,14 +254,66 @@ def _launch_prefix(cache):
     ]
 
 
-def _run(args, cwd, source, deadline, home):
-    cache = str((Path.home() / ".ya/tools").resolve())
-    env = {
+def _environment(home, cache):
+    return {
         "PATH": os.defpath, "LC_ALL": "C", "HOME": str(home), "TERM": "dumb",
-        "XDG_CONFIG_HOME": str(home), "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1",
-        "YA_CACHE_DIR_TOOLS": cache,
+        "TMPDIR": str(home), "XDG_CONFIG_HOME": str(home), "PYTHONNOUSERSITE": "1",
+        "PYTHONSAFEPATH": "1", "YA_CACHE_DIR_TOOLS": str(cache),
         "YA_NO_RESPAWN": "1", "YA_NEW_PGROUP": "no",
     }
+
+
+def _resource_stamp(directory, binary):
+    """A missing or mismatched installation stamp makes ya attempt another fetch."""
+    relative = binary.resolve(strict=True).relative_to(directory)
+    if len(relative.parts) < 3 or relative.parts[0] != "v3":
+        raise local_checks.CheckError("Unexpected native resource layout.")
+    stamp = directory / "v3" / relative.parts[1] / "INSTALLED"
+    value = _read_tool(stamp, 17)
+    if not 0 < len(value) <= 16:
+        raise local_checks.CheckError("Invalid native resource stamp.")
+    return value
+
+
+def ready(directory, binary):
+    try:
+        expected = _read_tool(binary.with_suffix(".stamp"), 17)
+        return _resource_stamp(directory, binary) == expected
+    except (OSError, RuntimeError, ValueError, local_checks.CheckError):
+        return False
+
+
+def prepare(ya, directory, private, deadline):
+    """Ask the installed native client for its own formatters in an empty root."""
+    stage = private / "source"
+    stage.mkdir()
+    (stage / ".arcadia.root").touch()
+    (stage / "ya.conf").write_bytes(_ya_config(None))
+    (directory / "bin").mkdir()
+    for name in FORMATTERS:
+        args = [ya, "--no-report", "--no-logs", "--no-respawn", "tool",
+                "--disable-fastpath", "--print-path", name]
+        code, stdout, _ = local_checks.linters.bounded_process(
+            "Arc formatter setup", args, stage, deadline, _environment(private, directory),
+        )
+        if code:
+            raise local_checks.CheckError("Native formatter unavailable.")
+        path = Path(stdout.decode().strip())
+        if (not path.is_absolute() or path.resolve(strict=True) != path
+                or not path.is_relative_to(directory / "v3") or not path.is_file()
+                or path.stat().st_uid != os.getuid() or path.stat().st_nlink != 1
+                or not os.access(path, os.X_OK)):
+            raise local_checks.CheckError("Unexpected formatter path.")
+        # Some native packages are extracted with group-writable permissions.
+        path.parent.chmod(0o700)
+        path.chmod(0o700)
+        link = directory / "bin" / name
+        link.with_suffix(".stamp").write_bytes(_resource_stamp(directory, path))
+        link.symlink_to(os.path.relpath(path, link.parent))
+
+
+def _run(args, cwd, source, deadline, home, cache):
+    env = _environment(home, cache)
     _remaining(deadline)
     # A seekable, private stdin copy avoids pipe deadlocks and live source reads.
     with tempfile.TemporaryFile() as stdin:
@@ -266,7 +321,7 @@ def _run(args, cwd, source, deadline, home):
         stdin.seek(0)
         try:
             return local_checks.linters.bounded_process(
-                "ya style", [*_launch_prefix(cache), *args], cwd, deadline, env, stdin=stdin,
+                "ya style", [*_launch_prefix(str(cache)), *args], cwd, deadline, env, stdin=stdin,
                 output_limit=len(source) + MAX_OUTPUT_GROWTH,
             )
         except local_checks.linters.LintError as exc:
@@ -342,7 +397,7 @@ def _diagnostic(
 
 
 def check(root: Path, executable: str, sources: dict[str, bytes], *, rules,
-          deadline: float) -> list[str]:
+          deadline: float, cache: Path) -> list[str]:
     """Return bounded findings or report an incomplete check for the candidate."""
     targets = sorted(path for path in sources if applies(path))
     if not targets:
@@ -367,7 +422,7 @@ def check(root: Path, executable: str, sources: dict[str, bytes], *, rules,
                 filename.parent.mkdir(parents=True, exist_ok=True)
                 args = [str(binary), "--no-report", "--no-logs", "--no-respawn",
                         "style", "--check", f"--stdin-filename={filename}"]
-                result = _run(args, filename.parent, sources[path], deadline, Path(tmp))
+                result = _run(args, filename.parent, sources[path], deadline, Path(tmp), cache)
                 if finding := _diagnostic(path, filename, sources[path], *result):
                     if len(findings) < local_checks.DIAGNOSTIC_LIMIT:
                         findings.append(finding)

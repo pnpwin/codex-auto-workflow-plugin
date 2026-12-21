@@ -49,6 +49,11 @@ def folder(cwd):
     return cwd
 
 
+def workspace(cwd):
+    """Keep activation and file checks on the same side of the project boundary."""
+    return local.boundary(cwd)[0] or folder(cwd)
+
+
 def _names(sources):
     keys = set()
     seen = set()
@@ -241,7 +246,7 @@ def select(rules, sources, *, early=False, arc=False):
     return list(jobs.values())
 
 
-def program(name, root, data):
+def program(name, root, data, *, external_only=False, generations=None):
     """Use a private tool installation or an external, absolute command on the host."""
     if name == "ya":
         import arc_style
@@ -250,6 +255,13 @@ def program(name, root, data):
         except local.CheckError as exc:
             raise Incomplete("ya unavailable. Check the installed native Arcadia tools.") from exc
     directories = [data / "tools" / "bin"]
+    if not external_only:
+        import provision
+        try:
+            if binary := provision.managed(name, root, data, generations):
+                return str(binary)
+        except (OSError, local.CheckError) as exc:
+            raise Incomplete(f"{name} setup incomplete. Start a new session to retry.") from exc
     if name == "ruff":
         # Previous installations placed this reviewed tool in a versioned directory.
         directories.append((data / local.PILOT_RUFF).parent)
@@ -269,10 +281,11 @@ class Tools:
     def __init__(self, root, data):
         self.root, self.data = root, data
         self.selected = {}
+        self.generations = {}
 
     def __call__(self, name):
         if name not in self.selected:
-            path = program(name, self.root, self.data)
+            path = program(name, self.root, self.data, generations=self.generations)
             self.selected[name] = path, local._stamp(os.stat(path))
         return self.selected[name][0]
 
@@ -349,7 +362,12 @@ def _execute(root, tools, rules, job, deadline):
         return _ruff(root, binary, rules, job, deadline)
     if name == "ya":
         import arc_style
-        return arc_style.check(root, binary, job.files, rules=rules, deadline=deadline)
+        import provision
+        try:
+            cache = provision.arc_cache(tools.data, binary)
+        except (OSError, local.CheckError) as exc:
+            raise Incomplete("Arc formatter setup incomplete. Start a new Arc session to retry.") from exc
+        return arc_style.check(root, binary, job.files, rules=rules, deadline=deadline, cache=cache)
     prefix, sources = _relative(job)
     if name in formatters.FILES:
         result = formatters.check(root, name, binary, job.options, sources, deadline=deadline)
@@ -382,6 +400,8 @@ def check(root, data, sources, read, *, early, arc, deadline):
             problems.append(f"{job.name} could not check this snapshot. Verify the tool and project rules.")
         if len(findings) >= local.DIAGNOSTIC_LIMIT:
             break
+    if time.monotonic() >= deadline:
+        raise Incomplete("Lint deadline reached.")
     rules.verify()
     tools.verify()
     if problems:

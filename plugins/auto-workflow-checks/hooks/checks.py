@@ -67,15 +67,16 @@ def feedback(message):
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": message}}
 
 
-def _private_data(data, cwd):
+class DataOverlap(ValueError):
+    """Events from this directory must not consume profile state."""
+
+
+def _private_data(data):
     info = data.stat()
     if (not data.is_absolute() or data.is_symlink() or info.st_uid != os.getuid()
             or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode)):
         raise ValueError("untrusted data")
     location = data.resolve()
-    tree = local.boundary(cwd)[0]
-    if cwd.is_relative_to(location) or tree and location.is_relative_to(tree):
-        raise ValueError("overlapping plugin data")
     settings = local.read_scope(data)
     if any(str(p) in settings["projects"] for p in (location, *location.parents)):
         raise ValueError("plugin data under project")
@@ -236,8 +237,36 @@ def named_edits(event, root, cwd, names, data, settings):
     return feedback("\n".join(messages)[:12000]) if messages else {}
 
 
+def prepare_data(data, cwd):
+    location = data.resolve()
+    workspace = discovery.workspace(cwd)
+    if (not data.is_absolute() or cwd.is_relative_to(location)
+            or workspace and location.is_relative_to(workspace)):
+        raise DataOverlap("overlapping plugin data")
+    if not data.exists():
+        profile = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        if (cwd == Path.home().resolve() and location.is_relative_to(cwd)
+                and not location.is_relative_to(profile / "plugins/data")):
+            raise ValueError("unexpected data location at home")
+        # A new Codex profile need not have a plugins/data directory yet.
+        data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return _private_data(data)
+
+
 def handle(event, data):
     name = event.get("hook_event_name")
+    if name == "SessionStart":
+        if event.get("source") in ("compact", "fork", "clear"):
+            return {}
+        import provision
+        cwd = Path(event["cwd"]).resolve(strict=True)
+        prepare_data(data, cwd)
+        failed = provision.ensure(data, cwd)
+        if failed:
+            return {"systemMessage": "Checks could not prepare " + ", ".join(failed)
+                    + " tools. Check network and runtime availability, then start a new session."
+                    + " A missing required tool stops the commit."}
+        return {}
     if name not in ("PreToolUse", "PostToolUse", "PostModelRequest"):
         return {}
     args = event.get("tool_input")
@@ -249,13 +278,7 @@ def handle(event, data):
         return {}
     try:
         cwd = Path(event["cwd"]).resolve(strict=True)
-        if not data.exists() and data.is_absolute():
-            # A new Codex profile need not have a plugins/data directory yet.
-            workspace = local.boundary(cwd)[0] or cwd
-            if (not data.resolve().is_relative_to(workspace)
-                    or workspace == Path.home().resolve() and data.resolve().is_relative_to(workspace / ".codex/plugins/data")):
-                data.mkdir(mode=0o700, parents=True, exist_ok=True)
-        settings = _private_data(data, cwd)
+        settings = prepare_data(data, cwd)
         if candidate:
             work = args.get("workdir") or args.get("cwd") or "."
             refusal, outcome = commit_lint.guard(candidate, work, cwd, data, git_scope)
@@ -276,6 +299,9 @@ def handle(event, data):
                 record(data, event, "Usage")
             return {}
         return named_edits(event, root, cwd, names, data, settings)
+    except DataOverlap:
+        # An unrelated post-event has no eligible baseline in this directory.
+        return deny(commit_lint.ENVIRONMENT) if candidate else {}
     except discovery.Incomplete as exc:
         if name == "PostToolUse":
             return feedback(f"Early lint incomplete. {exc} No code defect established.")
