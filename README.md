@@ -7,6 +7,10 @@ start a native Goal when a verifiable local result plausibly needs another pass.
 The plugin supplies guidance to the model. Codex handles permissions, tools,
 and continuation.
 
+**[Auto Workflow Checks](CHECKS.md)** is an optional companion to either edition.
+It reports lint issues after edits and checks the staged files before a Git or
+Arc commit. Enable it only for projects you trust and configure explicitly.
+
 ## Choose one variant
 
 - **Auto Workflow** (`auto-workflow`) guides scoping and native TODOs. It can
@@ -45,6 +49,9 @@ For Automatic Goals, install `auto-workflow-goals@auto-workflow-local`
 instead. Use one variant per profile. In a new interactive Codex session, use
 `/hooks` to review and trust the `UserPromptSubmit` and `SubagentStart` handlers.
 The installed edition uses native Goals when `features.goals` is enabled.
+For Checks, replace `v0.4.0` with the full reviewed commit ID that
+contains it, follow [its setup instructions](CHECKS.md#installation)
+and review its hooks separately. The planning editions work without it.
 
 If GitHub marketplace installation is unavailable, download the marketplace
 ZIP from [GitHub Releases](https://github.com/pnpwin/codex-auto-workflow-plugin/releases).
@@ -99,6 +106,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tests/native_smoke.py
 python3 -B tests/native_worker_smoke.py
 python3 -B tests/native_benchmark_smoke.py
+python3 -B tests/native_lint_smoke.py --ruff "$(command -v ruff)"
 ```
 
 The installation smoke checks registration and trust in a temporary profile.

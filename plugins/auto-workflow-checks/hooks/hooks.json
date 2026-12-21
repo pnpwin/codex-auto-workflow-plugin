@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

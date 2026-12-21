@@ -68,12 +68,20 @@ class HookTests(unittest.TestCase):
             self.assertEqual(raw("auto-workflow-goals", value), {})
     def test_marketplace_variants(self):
         market = json.loads((R / ".agents/plugins/marketplace.json").read_text())
-        self.assertEqual(len(market["plugins"]), 2)
+        self.assertCountEqual([e["name"] for e in market["plugins"]],
+                              ["auto-workflow", "auto-workflow-goals", "auto-workflow-checks"])
         for entry in market["plugins"]:
             p = R / entry["source"]["path"]
             m = json.loads((p / ".codex-plugin/plugin.json").read_text())
             self.assertEqual(m["name"], entry["name"])
             self.assertEqual(entry["policy"]["installation"], "AVAILABLE")
             self.assertTrue((p / m["hooks"]).is_file())
+            if entry["name"] == "auto-workflow-checks":
+                self.assertEqual(set(json.loads((p / m["hooks"]).read_text())["hooks"]),
+                                 {"PreToolUse", "PostToolUse", "PostModelRequest"})
+                self.assertFalse((p / ".codex").exists())
+                self.assertEqual({f.name for f in (p / "hooks").glob("*.py")}, {
+                    "checks.py", "early_lint.py", "commit_lint.py", "linters.py", "local_checks.py"})
+                continue
             self.assertEqual(set(json.loads((p / m["hooks"]).read_text())["hooks"]), {"UserPromptSubmit", "SubagentStart"})
             self.assertEqual((p / "hooks/route.py").read_bytes(), (R / "src/route.py").read_bytes())
