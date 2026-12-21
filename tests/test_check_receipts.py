@@ -485,8 +485,8 @@ class Receipts(unittest.TestCase):
         f = self.f
         for follow in (False, True):
             fields = f.spawn("critic")
-            args = self.call("ls", **fields)
-            f.event("PreToolUse", **args)
+            args = self.call("ls artifact.md", **fields)
+            self.assertEqual(f.event("PreToolUse", **args), {})
             f.event("PostToolUse", tool_response={"exit_code": 0, "stdout": "artifact.md"}, **args)
             if follow:
                 args = self.call("cat artifact.md", **fields)

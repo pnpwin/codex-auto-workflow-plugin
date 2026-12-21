@@ -567,9 +567,15 @@ hosted tool or interactive session. The hook sees the reported project and
 command, not the eventual network transaction. It does not sandbox another
 process or prove the outgoing history. Keep normal native permissions,
 remote branch protections and CI. Custom roles inherit the parent's sandbox.
-The hook restricts covered tools for architects and reviewers to reads. Reviewers can read plain relative paths with `cat`, `head`,
-`tail`, `ls` and `wc`, search with `grep -F -e WORD FILE` and request
-Git observations from the parent. Direct Git helpers are outside the read allowlist. Supply
+Architects and reviewers can inspect one regular file from the assigned
+snapshot per covered shell call in `default` or `acceptEdits` mode.
+Use a literal relative path with `cat`, `head`,
+`tail`, `ls`, `wc` or `grep -F -e WORD FILE`. Directory listings, links and
+paths missing from the snapshot are denied. Before execution Checks reads
+the selected bytes without following links and verifies the recorded digest
+within the 16 MiB input limit. This preflight cannot lock the file between
+the hook and the shell. Keep the checkout stable and use the native sandbox.
+Request Git observations from the parent. Direct Git helpers are outside the read allowlist. Supply
 tool outputs and source excerpts with the assignment. If source access is
 insufficient, withhold approval and collect the missing evidence.
 Missing or unstable agent metadata, hook failures and

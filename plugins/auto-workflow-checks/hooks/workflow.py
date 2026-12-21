@@ -19,8 +19,8 @@ Authorized local deliverables only. Skip discussion, planning, cancellations, op
 Use fresh spawn_agent calls with agent_type below, unique task_name and scoped message (criteria, evidence, limits). Follow owner and AGENTS.md/profile. Pass prescribed model and reasoning_effort with fork_turns=none, else inherit. Report unavailable routes without substitution. No nested delegation.
 Short: implement. Long: awc_architect plans dependencies and risks, then awc_worker per independent scope. Wait and integrate. Run local checks.
 Read-only JSON reviews: awc_critic assesses design, then a different awc_verifier checks the approved version. Share results, exit codes and gaps concisely. Fix defects, replan via awc_architect. Edits reset both approvals. For missing proof, collect it and retry with a fresh awc_verifier on that version. If blocked, explain and stop. Never invent approval. Push requires a separate direct request and identical approved code."""
-WORKER = """[Checks • native child] Stay in scope. No delegation or publishing. Architects and reviewers are read only. Inspect one file at a time, never in parallel. Use literal cat FILE with a relative path for verifiable bytes. Discovery via head, tail, ls, wc or grep -F -e WORD FILE alone cannot attest a file. No wrappers, Git, tests or messages in a read-only role. Request needed proof in the final report."""
-READ_DENIAL = ("Read-only role. Use one literal cat FILE at a time, with a relative path. "
+WORKER = """[Checks • native child] Stay in scope. No delegation or publishing. Architects and reviewers are read only. Inspect one bound regular file at a time, never in parallel. No directory listings or links. Use literal cat FILE with a relative path for verifiable bytes. Discovery via head, tail, ls, wc or grep -F -e WORD FILE alone cannot attest a file. No wrappers, Git, tests or messages in a read-only role. Request needed proof in the final report."""
+READ_DENIAL = ("Read-only role. Use one literal cat FILE on a regular file in the assigned snapshot. "
                "Do not retry blocked tools. For obtainable evidence a verifier returns missing, not blocked.")
 REVIEW_FORMAT = {
     "critic": 'End with only JSON {"role":"critic","verdict":"approve","evidence":"specific observations"}. Other verdicts: defect, approach. Group all material findings now. Tie each to an original criterion and a concrete failure. Separate optional suggestions. On recheck, verify the repair and any material regressions.',
@@ -660,30 +660,61 @@ def apply_receipt(s, agent, a, verdict=None, finding=None, observation=None):
         s["findings"].append(entry)
 
 
-def readonly_call(e):
+def read_operand(e):
+    """Return one literal filename, the empty string for pwd, or None to deny."""
     if e.get("tool_name") != "Bash":
-        return False
+        return None
     args = e.get("tool_input")
     if not isinstance(args, dict) or set(args) != {"command"}:
-        return False
+        return None
     command = args["command"]
     if not isinstance(command, str):
-        return False
-    if command.startswith("cat ") and len(command.split()) != 2:
-        return False
+        return None
     if command == "pwd":
-        return True
-    if re.fullmatch(r"grep -F -e [a-zA-Z0-9_]+ [a-zA-Z0-9_./+-]+", command):
-        command = "cat " + command.split()[-1]
-    if not re.fullmatch(r"(?:cat|head|tail|ls|wc)(?: [a-zA-Z0-9_./+-]+)*", command):
+        return ""
+    match = re.fullmatch(r"(?:cat|head|tail|ls|wc|grep -F -e [a-zA-Z0-9_]+) ([a-zA-Z0-9_./+-]+)", command)
+    if not match:
+        return None
+    name = match[1]
+    if (name.startswith(("-", "/")) or name.endswith("/") or not Path(name).parts
+            or command.startswith("tail +")  # tail +N addresses stdin, use ./+N for a literal file
+            or any(p.casefold() in ("..", ".git") for p in Path(name).parts)):
+        return None
+    return name
+
+
+def snapshot_read(e, state, member, root):
+    """Check the bound file and current bytes before admitting a reviewer tool."""
+    if (member["done"] or "early" in member or member["version"] != state["version"]
+            or member["generation"] != state["generation"] or state["phase"] == "blocked"):
         return False
-    root = Path(e["cwd"]).resolve()
-    for arg in command.split()[1:]:
-        if arg.startswith(("-", "/")) or ".." in Path(arg).parts or ".git" in Path(arg).parts:
+    name = read_operand(e)
+    target = state.get("target")
+    if name is None:
+        return False
+    if target:
+        if (not TEXT_FILE.fullmatch(target) or name != target
+                or e["tool_input"]["command"].split()[0] not in ("cat", "head", "tail", "wc")):
             return False
-        if not (root / arg).resolve().is_relative_to(root):
-            return False
-    return True
+    if not name:
+        return True
+    path = Path(e["cwd"]) / name
+    if not path.is_relative_to(root) or ".." in path.parts:
+        return False
+    relative = path.relative_to(root).as_posix()
+    recorded = state["files"].get(digest(relative))
+    if not recorded or (not target and not recorded.startswith(("100644:", "100755:"))):
+        return False
+    try:
+        # Membership precedes the descriptor-relative, no-follow read. A changed
+        # parent or leaf must fail even if a link points at identical content.
+        content = local_checks.read_sources(root, [relative]).get(relative)
+    except (OSError, ValueError, local_checks.SnapshotError, local_checks.CheckError):
+        return False
+    if content is None:
+        return False
+    current = hashlib.sha256(content).hexdigest()
+    return recorded == current if target else recorded in ("100644:" + current, "100755:" + current)
 
 
 def permitted_push(s, e, snap, root):
@@ -867,7 +898,7 @@ def observation_digest(value):
 def confirmed_file(e, snap, root, *, state=None):
     """Some clients report only stdout. Verify literal file bytes, never infer exit status."""
     output = e.get("tool_response")
-    if not isinstance(output, str) or (state is None and not output.strip()) or not readonly_call(e):
+    if not isinstance(output, str) or (state is None and not output.strip()) or read_operand(e) is None:
         return None
     match = re.fullmatch(r"cat ([a-zA-Z0-9_./+-]+)", e["tool_input"]["command"])
     if not match:
@@ -1016,8 +1047,6 @@ def process(s, e, root, data, agent, turn, parent_turn):
             return deny("The assigned turn is no longer active.")
         if name == "PreToolUse" and (tool in SPAWN or outgoing(e)):
             return deny("Workers cannot dispatch another Checks cycle or publish.")
-        if name == "PreToolUse" and a and a["role"] in READ_ONLY and not readonly_call(e):
-            return deny(READ_DENIAL)
         if name == "PostToolUse" and tool == "Bash" and a and not a["done"] and a["role"] in REVIEWS:
             return record_read(s, a, e, root) or {}
         return {}
@@ -1209,7 +1238,7 @@ def run(db, e, cwd, data):
                 return deny("Incomplete or mismatched delegation identity.")
             if e.get("tool_name") in SPAWN or outgoing(e):
                 return deny("Delegated tasks cannot start another review chain or publish.")
-            if binding[0] in READ_ONLY and not readonly_call(e):
+            if binding[0] in READ_ONLY and read_operand(e) is None:
                 return deny(READ_DENIAL)
             if not row or binding[1] != row[0]:
                 return deny("This delegation is no longer active.")
@@ -1405,23 +1434,28 @@ def run(db, e, cwd, data):
     if actor and name != "SubagentStart":
         member = state["agents"].get(agent)
         if not member or member["turn"] != turn:
-            return deny("Unbound or stale worker turn.") if name == "PreToolUse" and member else {}
+            return deny("Unbound or stale worker turn.") if name == "PreToolUse" and (member or binding) else {}
     if name == "SubagentStop" and not actor:
         return {}
     role = state["agents"].get(agent, {}).get("role", "other" if actor else "main")
-    if name == "PreToolUse" and role in REVIEWS and state.get("target"):
-        command = e.get("tool_input", {}).get("command", "")
-        allowed = {op + " " + state["target"] for op in ("cat", "head", "tail", "wc")}
-        if (not TEXT_FILE.fullmatch(state["target"]) or command not in allowed
-                or (root / state["target"]).is_symlink()):
-            return deny("Only the named text artifact is in scope. Ask the parent for source evidence.")
+    if name == "PreToolUse" and binding and binding[0] != role:
+        return deny("The assigned role no longer matches this task.")
+    supported = e.get("permission_mode") in {"default", "acceptEdits"}
+    if name == "PreToolUse" and role in READ_ONLY:
+        if not supported:
+            return deny("Read-only role requires default or acceptEdits permission mode.")
+        if not snapshot_read(e, state, member, root):
+            return deny(READ_DENIAL)
     if name == "PostModelRequest":
         if e.get("thread_id") and e["thread_id"] != (actor or e["session_id"]):
             return {}
         if not actor and turn == parent_turn:
             record_usage(db, task, state, e, agent, role)
         return {}
-    if e.get("permission_mode") not in {"default", "acceptEdits"}:
+    # The shell ledger has paired this return with an admitted read. A mode
+    # change after admission must not hide an incomplete or mismatched result.
+    read_return = name == "PostToolUse" and role in REVIEWS and e.get("tool_name") == "Bash"
+    if not supported and not read_return:
         if name == "PreToolUse" and (outgoing(e) or e.get("tool_name") in SPAWN):
             return deny("Checks requires an active default or acceptEdits permission mode to dispatch or publish.")
         return {}
