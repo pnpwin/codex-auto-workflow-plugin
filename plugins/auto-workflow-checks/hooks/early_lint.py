@@ -26,7 +26,8 @@ def targets(event):
     tool, args = event.get("tool_name"), event.get("tool_input")
     if tool in {"Bash", "exec_command"} and isinstance(args, dict):
         command = args.get("command", args.get("cmd"))
-        if not isinstance(command, str) or ">" not in command:
+        # Skip possible shell comments. A redirection in a comment names no edit.
+        if not isinstance(command, str) or ">" not in command or "#" in command:
             return []
         parts = [m for m in SHELL_PART.finditer(command.strip()) if m[1]]
         if len(parts) != 1 or parts[0][1] not in {">", ">>"}:

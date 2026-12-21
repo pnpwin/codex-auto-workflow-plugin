@@ -133,12 +133,22 @@ class LocalHooks(LintCase):
 
     def test_ambiguous_edits_do_not_scan_neighbouring_changes(self):
         for command in ("printf text > $name.py", "echo x > a.py && echo y > b.py", "echo '> a.py'",
-                        "python -c 'p.write_text(data)'", "echo x > *.py"):
+                        "python -c 'p.write_text(data)'", "echo x > *.py", "echo msg # > someone-else.py"):
             call = dict(tool_name="Bash", tool_input={"command": command}, tool_use_id=command)
             self.assertEqual(self.send("PreToolUse", **call), {})
             (self.root / "someone-else.py").write_text(f"import os\n# {command}\n")
             self.assertEqual(self.send("PostToolUse", **call), {})
         self.assertEqual(self.calls(), [])
+
+    def test_unmatched_project_does_not_inherit_the_callers_telemetry(self):
+        target = self.base / "unlisted"
+        (target / ".git").mkdir(parents=True)
+        for command in (f"git -C '{target}' commit -a", f"git -C '{target}' commit"):
+            self.send("PreToolUse", tool_name="Bash", tool_input={"command": command})
+        with patch.object(checks.commit_lint, "_arc", return_value=os.fsencode(target)):
+            result = self.send("PreToolUse", tool_name="Bash", tool_input={"command": "arc commit"})
+            self.denied(result, "index")
+        self.assertFalse(self.db.exists())
 
     def test_bad_workdir_outside_project_cannot_create_receipts(self):
         for command, workdir in (("git commit", "absent"), ("git -C absent commit", ".")):

@@ -1,10 +1,12 @@
 """Exercise native lint hooks with an isolated Codex profile and loopback provider."""
 
 import argparse
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -115,12 +117,19 @@ def main():
                             "content": [{"type": "output_text", "text": "Done."}],
                         }
                     rid = f"response-{n}"
+                    usage = {
+                        "input_tokens": 100,
+                        "input_tokens_details": {"cached_tokens": 30},
+                        "output_tokens": 5,
+                        "output_tokens_details": {"reasoning_tokens": 2},
+                        "total_tokens": 105,
+                    }
                     body = "".join(
                         "data: " + json.dumps(x) + "\n\n"
                         for x in [
                             {"type": "response.created", "response": {"id": rid}},
                             {"type": "response.output_item.done", "item": item},
-                            {"type": "response.completed", "response": {"id": rid}},
+                            {"type": "response.completed", "response": {"id": rid, "usage": usage}},
                         ]
                     ).encode()
                     self.send_response(200)
@@ -179,6 +188,15 @@ def main():
                 thread.join()
         assert not errors, errors
         assert len(requests) == 6
+        with closing(sqlite3.connect((data / "lint.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            stats = db.execute(
+                "SELECT count(*),sum(input_tokens),sum(cached_tokens),sum(output_tokens) "
+                "FROM events WHERE kind='Usage'"
+            ).fetchone()
+            assert stats == (6, 600, 180, 30), stats
+            outcomes = dict(db.execute("SELECT kind, count(*) FROM events GROUP BY kind"))
+            for kind in ("EarlyLintFinding", "CommitLintFinding", "CommitLintClean"):
+                assert outcomes.get(kind) == 1, outcomes
         executed = {
             e["params"]["item"]["id"]: e["params"]["item"]
             for e in events

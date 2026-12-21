@@ -349,7 +349,7 @@ def guard(candidates, work, cwd, data, git_scope):
             if issue is not None and (root or _project(vcs, base, data, git_scope)):
                 reason = (CANDIDATE + issue + " Only for an intended full staged commit, "
                           f"verify the index and run {vcs} commit -m alone with a literal message.")
-                return reason, INCOMPLETE
+                return reason, INCOMPLETE if root else None
             if root is None:
                 continue
             if not target.is_dir():
@@ -357,7 +357,7 @@ def guard(candidates, work, cwd, data, git_scope):
             if vcs == "arc":
                 actual = Path(_arc(root, deadline, "root", cwd=target).decode().rstrip("\n"))
                 if not actual.is_absolute() or actual.resolve(strict=True) != root:
-                    return INDEX, INCOMPLETE
+                    return INDEX, None
             elif any(k in os.environ for k in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE",
                                              "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")):
                 return CANDIDATE + "Git environment overrides may select a different index or worktree.", INCOMPLETE
