@@ -100,7 +100,7 @@ def _programs(root: Path, name: str, options: dict) -> list[tuple[Path, tuple]]:
 
 
 def identity(root: Path, project: dict) -> str:
-    """Key the selected settings and external executables for the approvals cache."""
+    """Identify the selected settings and external executables."""
     settings = _settings(project)
     if not settings:
         return ""
@@ -188,7 +188,7 @@ def _finding(name: str, path: str, line: int, column: int, code: str, message: s
     return f"{path}:{line}:{column}: [{name}] {_one_line(code, 64)} {_one_line(message, 240)}"
 
 
-def wrap_hint(findings: list[str]) -> str:
+def diagnostic_hint(findings: list[str]) -> str:
     """Only provide rule-specific guidance when a diagnostic actually needs it."""
     if any(re.search(r":\d+:\d+: \[flake8\] E999 SyntaxError: unexpected character "
                      r"after line continuation character\b", line) for line in findings):

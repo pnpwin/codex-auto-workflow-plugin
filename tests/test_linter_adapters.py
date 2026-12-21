@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.checks import linters
+from test_commit_lint import checks
+
+linters = checks.local.linters
 
 
 class LinterAdaptersTests(unittest.TestCase):

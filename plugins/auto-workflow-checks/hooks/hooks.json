@@ -1,33 +1,11 @@
 {
   "hooks": {
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "SubagentStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
             "timeout": 30
           }
         ]
@@ -38,29 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
             "timeout": 30
           }
         ]
@@ -71,18 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
-            "timeout": 30
-          }
-        ]
-      }
-    ],
-    "Interrupt": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$PLUGIN_ROOT/hooks/checks.py\"",
+            "command": "python3 -I -B \"$PLUGIN_ROOT/hooks/checks.py\"",
             "timeout": 30
           }
         ]

@@ -1,7 +1,6 @@
 """Read-only lint of plain Git and Arc index commits reported by Codex."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -285,56 +284,46 @@ def _check(root, vcs, data, project, deadline, observe=None):
     files = listing(root, deadline, project)
     if not files:
         return None
-    settings = local._ruff_settings(root, data, project=local.selected(project, files))
-    if not _config_matches(root, vcs, data, settings, deadline):
+    active = local.selected(project, files)
+    settings = local.ruff_settings(root, active)
+    identity = local.lint_identity(root, active, settings)
+    if (local.project_settings(root, data) != project
+            or not _config_matches(root, vcs, data, settings, deadline)):
         return CHANGED
-    identity = local.lint_identity(root, data, project=project, paths=files)
-    if not identity or local.project_settings(root, data) != project:
-        return CHANGED
-    diagnostics = []
-    observed = {}
-    batch = {}
-    staged = _git_blobs(root, files, deadline) if vcs == "git" else None
-    remaining = local.MAX_INPUT_BYTES
-    for path in files:
-        if staged is not None:
-            source = staged[path]
-        else:
+    if vcs == "git":
+        sources = _git_blobs(root, files, deadline)
+    else:
+        sources = {}
+        remaining = local.MAX_INPUT_BYTES
+        for path in files:
             source = _arc(root, deadline, "show", ":" + path)
-            observed[path] = hashlib.sha256(source).digest()
             remaining -= len(source)
             if remaining < 0:
                 return INDEX
-        if settings and Path(path).suffix in local.RUFF_SUFFIXES:
-            findings, _ = local.run_ruff(root, settings, {path}, source=source, timeout=_remaining(deadline))
-            diagnostics.extend(findings)
-        if local.linters.applies(project, path):
-            batch[path] = source
-        if len(diagnostics) >= local.DIAGNOSTIC_LIMIT:
-            break
-    if len(diagnostics) < local.DIAGNOSTIC_LIMIT:
-        diagnostics.extend(local.extra_checks(root, project, batch, deadline=deadline))
+            sources[path] = source
+    diagnostics = local.check_sources(root, active, settings, sources, deadline=deadline, ruff_timeout=10)
     if files != listing(root, deadline, project):
         return CHANGED
     # Arc name-status does not contain immutable blob IDs.
-    for path, digest in observed.items():
-        if hashlib.sha256(_arc(root, deadline, "show", ":" + path)).digest() != digest:
-            return CHANGED
-    if (identity != local.lint_identity(root, data, paths=files)
+    if vcs == "arc":
+        for path, source in sources.items():
+            if _arc(root, deadline, "show", ":" + path) != source:
+                return CHANGED
+    if (local.project_settings(root, data) != project
+            or identity != local.lint_identity(root, active, local.ruff_settings(root, active))
             or not _config_matches(root, vcs, data, settings, deadline)):
         return CHANGED
     if observe:
         observe("CommitLintFinding" if diagnostics else "CommitLintClean")
     if diagnostics:
-        tools = "project lint" if batch else "Ruff"
-        visible = diagnostics[:local.DIAGNOSTIC_LIMIT]
-        hint = local.linters.wrap_hint(visible)
+        tools = "project lint" if active.get("linters") else "Ruff"
+        hint = local.linters.diagnostic_hint(diagnostics)
         if hint:
             return (f"Commit blocked by {tools}. " + hint
                     + "Recheck, stage only the intended changes, then retry the commit.\n"
-                    + "\n".join(visible))
+                    + "\n".join(diagnostics))
         return (f"Commit blocked by {tools}. Fix and stage the affected files, then retry.\n"
-                + "\n".join(visible))
+                + "\n".join(diagnostics))
     return None
 
 
@@ -344,13 +333,13 @@ def _project(vcs, target, data, git_scope):
         if root and local.has_lint(local.project_settings(root, data)):
             return root
         return None
-    # Arc may be a large mount with no Git worktree or active review.
+    # Arc can be a large mount without a Git worktree.
     return next((p for p in (target, *target.parents)
                  if local.has_lint(local.project_settings(p, data))), None)
 
 
 def guard(tool_input, cwd, data, git_scope, *, observe=None):
-    """Return a refusal or defer to the ordinary workflow and native permissions."""
+    """Return a refusal or defer to native permissions."""
     if not isinstance(tool_input, dict) or not os.path.lexists(data / "local_checks.json"):
         return None
     # Leave headroom for the hook's own bookkeeping within its 30 s limit.

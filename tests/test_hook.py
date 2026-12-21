@@ -50,13 +50,6 @@ class HookTests(unittest.TestCase):
             self.assertIn("get_goal first", data["additionalContext"])
             self.assertIn("publishing, deployment, messaging", data["additionalContext"])
             self.assertIn("stay within the authorized read-only scope", data["additionalContext"])
-    def test_existing_editions_pass_through_native_checks_role_names(self):
-        for name in ("auto-workflow", "auto-workflow-goals"):
-            expected = raw(name, json.dumps(W).encode(), "SubagentStart")
-            for role in ("awc_architect", "awc_worker", "awc_critic", "awc_verifier"):
-                payload = json.dumps(W | {"agent_type": role}).encode()
-                self.assertEqual(raw(name, payload, "SubagentStart"), expected)
-
     def test_worker_hook_requires_host_identity_and_execution_mode(self):
         for changes in ({"agent_id": " "}, {"agent_type": None}, {"turn_id": ""}, {"permission_mode": "plan"}):
             self.assertEqual(raw("auto-workflow-goals", json.dumps(W | changes).encode(), "SubagentStart"), {})
@@ -85,14 +78,10 @@ class HookTests(unittest.TestCase):
             self.assertTrue((p / m["hooks"]).is_file())
             if entry["name"] == "auto-workflow-checks":
                 self.assertEqual(set(json.loads((p / m["hooks"]).read_text())["hooks"]),
-                                 {"UserPromptSubmit", "SubagentStart", "PreToolUse", "PostToolUse",
-                                  "SubagentStop", "Stop", "PostModelRequest", "Interrupt"})
-                self.assertEqual({file.stem for file in (p / ".codex/agents").glob("*.toml")},
-                                 {"awc_architect", "awc_worker", "awc_critic", "awc_verifier"})
-                for module in ("checks.py", "local_checks.py", "linters.py", "commit_lint.py",
-                               "early_lint.py", "workflow.py", "suite.py"):
-                    self.assertEqual((p / "hooks" / module).read_bytes(),
-                                     (R / "src/checks" / module).read_bytes())
+                                 {"PreToolUse", "PostToolUse", "PostModelRequest"})
+                self.assertFalse((p / ".codex").exists())
+                self.assertEqual({f.name for f in (p / "hooks").glob("*.py")}, {
+                    "checks.py", "early_lint.py", "commit_lint.py", "linters.py", "local_checks.py"})
                 continue
             self.assertEqual(set(json.loads((p / m["hooks"]).read_text())["hooks"]), {"UserPromptSubmit", "SubagentStart"})
             self.assertEqual((p / "hooks/route.py").read_bytes(), (R / "src/route.py").read_bytes())

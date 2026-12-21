@@ -1,21 +1,17 @@
 """Checks should describe recoverable errors without leaking command inputs."""
 import os
-import unittest
 from unittest.mock import patch
 
-import test_commit_lint as fixture
-from test_checks import workflow
+from test_commit_lint import LintCase, checks
 
 
-class FeedbackTests(unittest.TestCase):
+class FeedbackTests(LintCase):
     def setUp(self):
-        self.f = fixture.CommitTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.f.stage("ok = True\n")
+        super().setUp()
+        self.stage("ok = True\n")
 
     def denied(self, command, reason, **kw):
-        reply = self.f.pre(command, **kw)
+        reply = self.pre(command, **kw)
         item = reply["hookSpecificOutput"]
         self.assertEqual(item["permissionDecision"], "deny")
         msg = item["permissionDecisionReason"]
@@ -41,9 +37,9 @@ class FeedbackTests(unittest.TestCase):
                 self.assertIn("intended full staged commit", msg)
                 messages.add(msg)
         self.assertEqual(len(messages), 8)
-        self.assertFalse(self.f.calls())
-        self.assertEqual(self.f.pre("git commit -m 'fix formatting; keep & symbols'"), {})
-        self.assertEqual(len(self.f.calls()), 1)
+        self.assertFalse(self.calls())
+        self.assertEqual(self.pre("git commit -m 'fix formatting; keep & symbols'"), {})
+        self.assertEqual(len(self.calls()), 1)
 
     def test_invalid_workdir_and_arc_do_not_suggest_switching_tools(self):
         self.denied("git commit", "working directory", workdir=42)
@@ -51,19 +47,19 @@ class FeedbackTests(unittest.TestCase):
         msg = self.denied("arc commit -am PRIVATE_FIXTURE", "commit options")
         self.assertIn("arc commit", msg)
         self.assertNotIn("git commit", msg)
-        self.assertFalse(self.f.calls())
+        self.assertFalse(self.calls())
 
     def test_index_override_is_not_a_linter_error(self):
         with patch.dict(os.environ, GIT_INDEX_FILE="PRIVATE_FIXTURE"):
             msg = self.denied("git commit -m fix", "Git environment")
         self.assertNotIn("commit -m", msg)
-        self.assertFalse(self.f.calls())
+        self.assertFalse(self.calls())
 
     def test_escape_guidance_is_conditional_and_has_syntax_priority(self):
         msg = ("file.py:1:10: [flake8] E999 SyntaxError: unexpected character "
                "after line continuation character")
         length = "file.py:1:80: [flake8] E501 line too long (100 > 79 characters)"
-        hint = workflow.local_checks.linters.wrap_hint
+        hint = checks.local.linters.diagnostic_hint
         reply = hint([length, msg, msg])
         self.assertEqual(reply.count("apply_patch"), 1)
         self.assertIn("intentional string escapes", reply)
@@ -72,3 +68,26 @@ class FeedbackTests(unittest.TestCase):
         for different in (msg.replace("flake8", "mypy"), msg.replace("E999", "E901"),
                           "file.py:1:10: [flake8] E999 SyntaxError: invalid syntax", "unavailable"):
             self.assertEqual(hint([different]), "")
+
+
+class RuleHintTests(LintCase):
+    def test_no_phantom_tip_on_other_rules(self):
+        for findings in ([], ["f.py:5 F401"], ["f.py:1:2: [flake8] E302 before"],
+                         ["E501.py:1:2: [mypy] assignment"], ["flake8 missing"]):
+            self.assertEqual(checks.local.linters.diagnostic_hint(findings), "")
+
+    def test_e501_guidance_for_specific_findings_only(self):
+        msg = "sample.py:1:80: [flake8] E501 line too long (85 > 79 characters)"
+        hint = checks.local.linters.diagnostic_hint([msg, msg])
+        self.assertIn("adjacent literals", hint)
+        self.assertIn("exact value", hint)
+        self.assertEqual(hint.count("adjacent literals"), 1)
+        self.assertNotIn("sample.py", hint)
+        self.stage("value = 1\n")
+        with patch.object(checks.local, "run_ruff", return_value=([msg], None)):
+            denial = self.denied(self.pre(), "E501")
+        self.assertIn("stage only", denial)
+        self.assertIn("retry", denial)
+        self.assertIn(msg, denial)
+        self.assertNotIn("NOTE", denial)
+        self.assertEqual(self.pre(), {})

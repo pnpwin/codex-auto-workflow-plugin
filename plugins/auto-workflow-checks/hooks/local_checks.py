@@ -1,15 +1,13 @@
-"""Read-only workspace fingerprints and opt-in local lint checks."""
+"""Trusted project lint policy and shared checks for captured source bytes."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import re
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
@@ -26,32 +24,13 @@ class WorkspaceBusy(SnapshotError):
     """Files or Git state moved during a single inspection."""
 
 
-class NestedWorktree(SnapshotError):
-    """Git reported an opaque repository instead of reviewable files."""
-
-
 class CheckError(RuntimeError):
     """The selected local check could not be completed."""
 
 
-@dataclass(frozen=True)
-class Snapshot:
-    version: str
-    files: dict[str, str]
-    clean: bool
-    head: str
-
-
-@dataclass(frozen=True)
-class WorkFile:
-    mode: bytes
-    oid: bytes
-    digest: str
-
-
 FILE_MODES = {b"100644", b"100755", b"120000"}
 RUFF_SUFFIXES = {".py", ".pyi", ".pyw", ".ipynb"}
-DIAGNOSTIC_LIMIT = 20
+DIAGNOSTIC_LIMIT = linters.DIAGNOSTIC_LIMIT
 MAX_SETTINGS_BYTES = 64 * 1024
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -78,8 +57,6 @@ def _git(root: Path, *args: str, allow_missing: bool = False, timeout: float = 1
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SnapshotError(f"Git {args[0]} could not complete") from exc
-    if allow_missing and result.returncode == 1 and not result.stdout:
-        return b""
     if result.returncode:
         raise SnapshotError(f"Git {args[0]} exited with code {result.returncode}")
     return result.stdout
@@ -100,33 +77,20 @@ def _paths(output: bytes) -> list[bytes]:
     return output[:-1].split(b"\0")
 
 
-def _entries(output: bytes, *, index: bool) -> dict[str, tuple[bytes, bytes]]:
-    entries = {}
-    for entry in _paths(output):
-        metadata, separator, raw_path = entry.partition(b"\t")
-        fields = metadata.split()
-        if not separator or len(fields) != 3:
-            raise SnapshotError("unsupported Git entry")
-        mode, oid, stage = fields if index else (fields[0], fields[2], fields[1])
-        if mode not in FILE_MODES or stage != (b"0" if index else b"blob"):
-            raise SnapshotError("conflicted entries or submodules are unsupported")
-        if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid):
-            raise SnapshotError("invalid Git object identifier")
-        path = raw_path.decode("utf-8")
-        _parts(path)
-        if path in entries:
-            raise SnapshotError("duplicate Git entry")
-        entries[path] = mode, oid
-    return entries
-
-
-def _parent_fd(root_fd: int, parts: list[str]) -> int:
+def _parent_fd(root_fd: int, parts: list[str]) -> int | None:
     fd = os.dup(root_fd)
     try:
         for directory in parts:
             child = os.open(directory, DIRECTORY_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
+            try:
+                os.stat(".git", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            # Stay within one worktree, even on a named edit from its parent.
+            os.close(fd)
+            return None
     except BaseException:
         os.close(fd)
         raise
@@ -140,154 +104,21 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
-def _read_file(root_fd: int, path: str, object_format: str) -> WorkFile | None:
-    parts = _parts(path)
-    try:
-        parent_fd = _parent_fd(root_fd, parts[:-1])
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-
-    try:
-        leaf = parts[-1]
-        try:
-            before = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-        if stat.S_ISDIR(before.st_mode):
-            return None
-
-        blob_hash = hashlib.new(object_format)
-        content_hash = hashlib.sha256()
-        if stat.S_ISLNK(before.st_mode):
-            mode = b"120000"
-            contents = os.readlink(os.fsencode(leaf), dir_fd=parent_fd)
-            blob_hash.update(f"blob {len(contents)}\0".encode())
-            blob_hash.update(contents)
-            content_hash.update(contents)
-        elif stat.S_ISREG(before.st_mode):
-            mode = b"100755" if before.st_mode & stat.S_IXUSR else b"100644"
-            blob_hash.update(f"blob {before.st_size}\0".encode())
-            fd = os.open(leaf, FILE_FLAGS, dir_fd=parent_fd)
-            with os.fdopen(fd, "rb") as stream:
-                if _stamp(os.fstat(stream.fileno())) != _stamp(before):
-                    raise WorkspaceBusy("a workspace file changed during inspection")
-                remaining = before.st_size
-                while remaining:
-                    chunk = stream.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        raise WorkspaceBusy("a workspace file changed during inspection")
-                    remaining -= len(chunk)
-                    blob_hash.update(chunk)
-                    content_hash.update(chunk)
-        else:
-            raise SnapshotError("unsupported file type in workspace")
-
-        after = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-        if _stamp(before) != _stamp(after):
-            raise WorkspaceBusy("a workspace file changed during inspection")
-        return WorkFile(mode, blob_hash.hexdigest().encode(), f"{mode.decode()}:{content_hash.hexdigest()}")
-    except FileNotFoundError as exc:
-        raise WorkspaceBusy("a workspace file disappeared during inspection") from exc
-    finally:
-        os.close(parent_fd)
-
-
-def _head(root: Path) -> str:
-    raw_head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allow_missing=True).strip()
-    if not raw_head:
-        # Distinguish an unborn branch from a stale or unreadable direct HEAD.
-        ref = _git(root, "symbolic-ref", "--quiet", "HEAD").strip()
-        if _git(root, "rev-parse", "--verify", "--quiet", ref.decode(), allow_missing=True):
-            raise SnapshotError("Git HEAD is not readable")
-        return ""
-    if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", raw_head):
-        raise SnapshotError("invalid Git HEAD")
-    return raw_head.decode()
-
-
-def snapshot(root: Path) -> Snapshot:
-    """Retry one complete scan on motion. Never combine partial generations."""
-    try:
-        return _snapshot_once(root)
-    except WorkspaceBusy:
-        return _snapshot_once(root)
-
-
-def _snapshot_once(root: Path) -> Snapshot:
-    """Bind the final worktree and any divergent staging to a content identity."""
-    try:
-        root = root.resolve(strict=True)
-        top = _git(root, "rev-parse", "--show-toplevel").removesuffix(b"\n")
-        if Path(os.fsdecode(top)).resolve(strict=True) != root:
-            raise SnapshotError("workspace must be the Git worktree root")
-        object_format = _git(root, "rev-parse", "--show-object-format").strip().decode()
-        if object_format not in {"sha1", "sha256"}:
-            raise SnapshotError("unsupported Git object format")
-
-        head = _head(root)
-        committed = _entries(_git(root, "ls-tree", "-r", "-z", head), index=False) if head else {}
-        index_args = ("ls-files", "--stage", "-z")
-        untracked_args = ("ls-files", "--others", "--exclude-standard", "-z")
-        index_data = _git(root, *index_args)
-        untracked_data = _git(root, *untracked_args)
-        staged = _entries(index_data, index=True)
-        untracked = {path.decode("utf-8") for path in _paths(untracked_data)}
-        if any(path.endswith("/") or ".git" in path.casefold().split("/") for path in untracked):
-            raise NestedWorktree("nested worktree in the workspace")
-        files = {}
-        worktree = {}
-        root_fd = os.open(root, DIRECTORY_FLAGS)
-        try:
-            for path in sorted(committed.keys() | staged.keys() | untracked):
-                entry = _read_file(root_fd, path, object_format)
-                if entry is not None:
-                    files[path] = entry.digest
-                    worktree[path] = entry.mode, entry.oid
-                elif path in untracked:
-                    raise WorkspaceBusy("an untracked workspace file disappeared")
-        finally:
-            os.close(root_fd)
-
-        if (
-            _head(root) != head
-            or _git(root, *index_args) != index_data
-            or _git(root, *untracked_args) != untracked_data
-        ):
-            raise WorkspaceBusy("Git state changed during inspection")
-
-        staged_divergence = {}
-        for path in committed.keys() | staged.keys():
-            entry = staged.get(path)
-            if entry != committed.get(path) and entry != worktree.get(path):
-                staged_divergence[path] = [field.decode() for field in entry] if entry else None
-
-        # An ordinary stage or commit of the same workspace bytes preserves identity.
-        # Any independently staged version changes it, even when disk bytes are unchanged.
-        identity = json.dumps([files, staged_divergence], sort_keys=True, separators=(",", ":"))
-        version = hashlib.sha256(identity.encode()).hexdigest()
-        clean = bool(head) and committed == staged == worktree
-        return Snapshot(version, files, clean, head)
-    except (OSError, UnicodeError, ValueError) as exc:
-        raise SnapshotError("workspace contents could not be inspected completely") from exc
-
-
-def changed(before: dict[str, str], after: dict[str, str]) -> list[str]:
-    """Compare persisted path hashes with the current paths; removed files need no lint."""
-    return sorted(
-        path for path, digest in after.items()
-        if before.get(hashlib.sha256(path.encode()).hexdigest()) != digest
-    )
-
-
 def read_scope(data: Path) -> dict:
-    """Check the project map before opening the journal, even for opt-outs."""
+    """Read the project map from plugin data without inspecting configured tools."""
     settings_file = data / "local_checks.json"
     try:
         fd = os.open(settings_file, FILE_FLAGS)
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise CheckError("local_checks.json must be a regular file in plugin data")
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022 or info.st_nlink != 1):
+                raise CheckError(
+                    "local_checks.json must be a user-owned regular file without shared write access or links"
+                )
             contents = stream.read(MAX_SETTINGS_BYTES + 1)
+            if _stamp(os.fstat(fd)) != _stamp(info):
+                raise CheckError("local_checks.json changed while loading")
         if len(contents) > MAX_SETTINGS_BYTES:
             raise CheckError("local_checks.json is too large")
         settings = json.loads(contents.decode("utf-8"))
@@ -301,38 +132,22 @@ def read_scope(data: Path) -> dict:
     return settings
 
 
-def read_settings(data: Path) -> dict:
-    settings = read_scope(data)
-    if settings.get("unlisted", "required") not in ("required", "off"):
-        raise CheckError("unlisted must be required or off")
-    return settings
-
-
 def project_settings(root: Path, data: Path, *, settings=None) -> dict:
-    projects = (read_settings(data) if settings is None else settings)["projects"]
+    projects = (read_scope(data) if settings is None else settings)["projects"]
     if str(root) not in projects:
         return {}
     if data.resolve().is_relative_to(root.resolve()):
         raise CheckError("Plugin data must be outside the configured project")
     project = projects[str(root)]
-    allowed = {"ruff", "config", "unittest_modules", "linters", "review", "early", "prompt_guidance"}
+    allowed = {"ruff", "config", "linters", "early"}
     if (not isinstance(project, dict) or not project or set(project) - allowed
             or "config" in project and "ruff" not in project
-            or "early" in project and type(project["early"]) is not bool
-            or "prompt_guidance" in project and type(project["prompt_guidance"]) is not bool
-            or project.get("review", "required") not in ("off", "required")
-            or project.get("review") == "off" and not has_lint(project)):
+            or "early" in project and type(project["early"]) is not bool):
         raise CheckError("invalid project settings")
     try:
         linters.validate(project)
     except linters.LintError as exc:
         raise CheckError("invalid project lint selection") from exc
-    if "unittest_modules" in project:
-        modules = project["unittest_modules"]
-        if (not isinstance(modules, list) or not 1 <= len(modules) <= 32
-                or not all(isinstance(m, str) and re.fullmatch(r"test[a-zA-Z0-9_]{0,100}", m) for m in modules)
-                or len(set(modules)) != len(modules)):
-            raise CheckError("expected distinct unittest module names under tests")
     return project
 
 
@@ -340,19 +155,13 @@ def has_lint(project: dict) -> bool:
     return "ruff" in project or bool(project.get("linters"))
 
 
-def affects_ruff_policy(root, project, paths):
-    return "ruff" in project and any(
-        Path(p).name in {".ignore", ".gitignore"} or str(root / p) == project.get("config") for p in paths
-    )
-
-
-def selected(project: dict, paths, *, early=False, include_ruff=False) -> dict:
+def selected(project: dict, paths, *, early=False) -> dict:
     """Keep environment checks local to the tools that can actually run."""
     if early and not project.get("early", True):
         return {}
     suffixes = {Path(p).suffix for p in paths}
     subset = {}
-    if "ruff" in project and (include_ruff or not suffixes.isdisjoint(RUFF_SUFFIXES)):
+    if "ruff" in project and not suffixes.isdisjoint(RUFF_SUFFIXES):
         subset["ruff"] = project["ruff"]
         if "config" in project:
             subset["config"] = project["config"]
@@ -369,9 +178,7 @@ def applies(project: dict, path: str, *, early=False) -> bool:
                  or linters.applies(project, path, early=early)))
 
 
-def _ruff_settings(root: Path, data: Path, *, project=None) -> tuple[Path, Path | None] | None:
-    if project is None:
-        project = project_settings(root, data)
+def ruff_settings(root: Path, project: dict) -> tuple[Path, Path | None] | None:
     if "ruff" not in project:
         return None
 
@@ -383,24 +190,16 @@ def _ruff_settings(root: Path, data: Path, *, project=None) -> tuple[Path, Path 
         raise CheckError("configure an absolute Ruff configuration file")
     binary = Path(executable).resolve()
     if binary.is_relative_to(root) or Path(executable).is_relative_to(root):
-        raise CheckError("Ruff must be installed outside the reviewed worktree")
+        raise CheckError("Ruff must be installed outside the configured worktree")
     return binary, Path(config).resolve() if config is not None else None
 
 
-def lint_identity(root: Path, data: Path, *, project=None, paths=None, early=False, worktree=False) -> str | None:
-    """Include the selected binary and explicit CI configuration in the cache key."""
-    if project is None:
-        project = project_settings(root, data)
-    if not has_lint(project):
-        return None
-    active = project if paths is None else selected(
-        project, paths, early=early, include_ruff=worktree and affects_ruff_policy(root, project, paths),
-    )
-    settings = _ruff_settings(root, data, project=active)
+def lint_identity(root: Path, project: dict, settings) -> str:
+    """Bind the selected policy, executable identities and Ruff configuration."""
     identity = hashlib.sha256()
     identity.update(json.dumps(project, sort_keys=True).encode())
     try:
-        identity.update(linters.identity(root, active).encode())
+        identity.update(linters.identity(root, project).encode())
     except linters.LintError as exc:
         raise CheckError("Configured linter is unavailable") from exc
     for path in settings or ():
@@ -417,68 +216,6 @@ def lint_identity(root: Path, data: Path, *, project=None, paths=None, early=Fal
             if _stamp(os.fstat(stream.fileno())) != _stamp(info):
                 raise CheckError("Ruff settings changed")
     return identity.hexdigest()
-
-
-def destination(root: Path) -> str | None:
-    """Identify a single configured origin and attached branch without storing either."""
-    if any(key in os.environ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-                                         "GIT_COMMON_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")):
-        return None
-    try:
-        urls = _git(root, "remote", "get-url", "--push", "--all", "origin").splitlines()
-        branch = _git(root, "symbolic-ref", "--quiet", "HEAD").strip()
-    except SnapshotError:
-        return None
-    if len(urls) != 1 or not urls[0] or not branch.startswith(b"refs/heads/"):
-        return None
-    return hashlib.sha256(urls[0] + b"\0" + branch).hexdigest()
-
-
-def matches_push(root: Path, head: str, approved: str, command: str) -> bool:
-    """Check a literal destination, an immutable source and an explicit branch.
-
-    Resolve any configured URL rewrite locally. Never contact a remote or
-    put a URL from repository config in a hook message, log or database.
-    """
-    match = re.fullmatch(
-        r"git push -- ((?:https://|ssh://git@|git@|/)[a-zA-Z0-9._:/+-]+) "
-        r"([0-9a-f]{40}|[0-9a-f]{64}):(refs/heads/[a-zA-Z0-9_./+-]+)", command)
-    if not match or match[2] != head:
-        return False
-    url, _, branch = match.groups()
-    if hashlib.sha256((url + "\0" + branch).encode()).hexdigest() != approved:
-        return False
-    if destination(root) != approved:
-        return False
-    # The covered command receives the inherited Git configuration. A
-    # different effective URL (including a global rewrite) invalidates it.
-    # Git does not treat an ephemeral -c remote as a configured remote
-    # consistently. Inspect applicable rewrites without resolving any network URL.
-    try:
-        aliases = subprocess.run(
-            ["git", "-C", str(root), "config", "--null", "--get-regexp",
-             r"^(url\..*\.(pushinsteadof|insteadof)|remote\..*\.[a-zA-Z0-9-]+)$"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
-            env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0"),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if aliases.returncode == 1 and not aliases.stdout:
-        return True
-    if aliases.returncode or not aliases.stdout.endswith(b"\0"):
-        return False
-    for entry in aliases.stdout[:-1].split(b"\0"):
-        key, separator, prefix = entry.partition(b"\n")
-        if not separator:
-            return False
-        # A literal URL can itself name a configured remote with a different
-        # push destination. Check inherited config as well as local aliases.
-        if key.startswith(b"remote."):
-            if key[len(b"remote."):].rpartition(b".")[0] == url.encode():
-                return False
-        elif url.encode().startswith(prefix):
-            return False
-    return True
 
 
 def _single_line(value: str, limit: int) -> str:
@@ -516,15 +253,12 @@ def _diagnostics(root: Path, files: set[str], result: subprocess.CompletedProces
     return ordered
 
 
-def run_ruff(root, settings, files, *, source, timeout=15, worktree=False):
+def run_ruff(root, settings, files, *, source, timeout=15):
     """Send only the captured bytes. Ruff uses the name for rule selection."""
     executable, config = settings
     args = ["--config", str(config)] if config is not None else ["--isolated"]
     path, = files
-    if not worktree:
-        # A tracked staged blob must not be hidden by an unstaged ignore file.
-        args.append("--no-respect-gitignore")
-    args += ["--stdin-filename", str(root / path), "-"]
+    args += ["--no-respect-gitignore", "--stdin-filename", str(root / path), "-"]
     try:
         result = subprocess.run(
             [
@@ -549,6 +283,8 @@ def read_sources(root: Path, paths, *, limit=MAX_INPUT_BYTES) -> dict[str, bytes
             parts = _parts(path)
             try:
                 parent = _parent_fd(root_fd, parts[:-1])
+                if parent is None:
+                    continue
                 try:
                     info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
@@ -573,48 +309,25 @@ def read_sources(root: Path, paths, *, limit=MAX_INPUT_BYTES) -> dict[str, bytes
     return result
 
 
-def extra_checks(root, project, sources, *, deadline, early=False):
-    if not sources or not project.get("linters"):
+def check_sources(root, project, settings, sources, *, deadline, ruff_timeout):
+    """Run the selected adapters against the same captured bytes."""
+    if not sources:
         return []
+    findings = []
+    if settings:
+        for path, content in sources.items():
+            if Path(path).suffix not in RUFF_SUFFIXES:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CheckError("Ruff check timed out")
+            reports, _ = run_ruff(root, settings, {path}, source=content,
+                                  timeout=min(remaining, ruff_timeout))
+            findings.extend(reports)
+            if len(findings) >= DIAGNOSTIC_LIMIT:
+                return findings[:DIAGNOSTIC_LIMIT]
     try:
-        return linters.run(root, project, sources, deadline=deadline, early=early)
+        findings.extend(linters.run(root, project, sources, deadline=deadline))
     except linters.LintError as exc:
         raise CheckError("Configured check could not complete") from exc
-
-
-def check(root: Path, paths: list[str], data: Path, *, receipt=None, early=False) -> list[str]:
-    """Run only configured tools applicable to these paths and this phase."""
-    try:
-        deadline = time.monotonic() + 18
-        root = root.resolve(strict=True)
-        project = project_settings(root, data)
-        if not has_lint(project) or early and not project.get("early", True):
-            return []
-        findings = []
-        expand = affects_ruff_policy(root, project, paths)
-        active = selected(project, paths, early=early, include_ruff=expand)
-        settings = _ruff_settings(root, data, project=active)
-        if settings:
-            candidates = set(paths)
-            if expand:
-                candidates.update(snapshot(root).files)
-            files = read_sources(root, (p for p in candidates if Path(p).suffix in RUFF_SUFFIXES))
-            exit_code = 0
-            for path, content in files.items():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise CheckError("Ruff check timed out")
-                reports, status = run_ruff(root, settings, {path}, source=content, timeout=remaining,
-                                           worktree=True)
-                findings.extend(reports)
-                exit_code = max(exit_code, status)
-            if files and read_sources(root, files) != files:
-                raise WorkspaceBusy("Source changed during Ruff check")
-            if files and receipt is not None:
-                receipt.update(exit=exit_code, submitted=len(files))
-        if active.get("linters"):
-            sources = read_sources(root, (p for p in paths if linters.applies(active, p, early=early)))
-            findings.extend(extra_checks(root, active, sources, deadline=deadline, early=early))
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CheckError("Local checks could not complete") from exc
     return findings[:DIAGNOSTIC_LIMIT]

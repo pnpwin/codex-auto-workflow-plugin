@@ -6,8 +6,7 @@ if sys.argv[1:] not in ([], ["--check"]):
     raise SystemExit("usage: python3 build.py [--check]")
 CHECK = bool(sys.argv[1:])
 HOOK_EVENTS = ("UserPromptSubmit", "SubagentStart")
-CHECK_EVENTS = HOOK_EVENTS + ("PreToolUse", "PostToolUse", "SubagentStop", "Stop",
-                              "PostModelRequest", "Interrupt")
+CHECK_EVENTS = ("PreToolUse", "PostToolUse", "PostModelRequest")
 
 def emit(path, content):
     if CHECK:
@@ -24,26 +23,22 @@ entries = []
 for name, mode, label, about in [
     ("auto-workflow", "suggest", "Auto Workflow: Plan and TODO", "Native TODO; proposes Goals without preauthorizing creation."),
     ("auto-workflow-goals", "automatic", "Auto Workflow: Opt-in Automatic Goals", "Native TODO for multi-step work and automatic Goals for outcomes that need continuation."),
-    ("auto-workflow-checks", "checks", "Auto Workflow Checks", "Optional local checks and independent native review and verification for either edition."),
+    ("auto-workflow-checks", "checks", "Auto Workflow Checks", "Optional post-edit diagnostics and staged Git and Arc lint checks for configured projects."),
 ]:
     p = R / "plugins" / name
     checks = mode == "checks"
     put(p / ".codex-plugin/plugin.json", {
-        "name": name, "version": "0.1.0" if checks else "0.4.0", "description": about, "license": "MIT",
+        "name": name, "version": "0.1.1" if checks else "0.4.0", "description": about, "license": "MIT",
         "hooks": "./hooks/hooks.json", "interface": {"displayName": label},
     })
-    handler = "checks.py" if checks else "route.py"
-    command = f'python3 -I "$PLUGIN_ROOT/hooks/{handler}"' + ("" if checks else f" {mode}")
+    command = ('python3 -I -B "$PLUGIN_ROOT/hooks/checks.py"' if checks else
+               f'python3 -I "$PLUGIN_ROOT/hooks/route.py" {mode}')
     put(p / "hooks/hooks.json", {"hooks": {event: [{"hooks": [{
         "type": "command", "command": command, "timeout": 30 if checks else 3,
     }]}] for event in (CHECK_EVENTS if checks else HOOK_EVENTS)}})
-    if checks:
-        for role in ("architect", "worker", "critic", "verifier"):
-            filename = f"awc_{role}.toml"
-            emit(p / ".codex/agents" / filename, (R / "src/checks/agents" / filename).read_bytes())
-        for module in ("checks", "local_checks", "linters", "commit_lint", "early_lint", "workflow", "suite"):
-            emit(p / f"hooks/{module}.py", (R / f"src/checks/{module}.py").read_bytes())
-    else:
+    # Checks ships its own source directly. Only the two planning editions
+    # need copies of their common entry point in separate installations.
+    if not checks:
         emit(p / "hooks/route.py", (R / "src/route.py").read_bytes())
     emit(p / "LICENSE", (R / "LICENSE").read_bytes())
     entries.append({"name": name, "source": {"source": "local", "path": f"./plugins/{name}"},

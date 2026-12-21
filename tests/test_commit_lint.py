@@ -1,20 +1,20 @@
 """Commit preflights use staged bytes, never execute a user's shell command."""
-from contextlib import closing
 import itertools
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_checks import workflow
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins/auto-workflow-checks/hooks"))
+import checks
 
 
-class CommitTests(unittest.TestCase):
+class LintCase(unittest.TestCase):
+    """One temporary worktree, trusted policy and byte-checking Ruff substitute per test."""
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -51,7 +51,6 @@ class CommitTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.git("init", "--quiet")
-        self.request()
 
     def configure(self, **options):
         self.settings.write_text(json.dumps({
@@ -70,12 +69,8 @@ class CommitTests(unittest.TestCase):
         return file
 
     def event(self, name, **details):
-        return workflow.handle(dict(hook_event_name=name, session_id="s", turn_id=self.turn,
+        return checks.handle(dict(hook_event_name=name, session_id="s", turn_id=self.turn,
                                     permission_mode="default", cwd=str(self.root)) | details, self.data)
-
-    def request(self, prompt="Commit the prepared changes"):
-        self.turn = str(next(self.n))
-        self.event("UserPromptSubmit", prompt=prompt)
 
     def pre(self, command='git commit -m "fix"', **options):
         return self.event("PreToolUse", tool_name="Bash", tool_use_id=str(next(self.n)),
@@ -91,6 +86,8 @@ class CommitTests(unittest.TestCase):
         log = self.base / "calls"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+
+class CommitTests(LintCase):
     def test_bad_index_clean_disk_first_commit_then_retry(self):
         f = self.stage("import os\n")
         f.write_text("answer = 42\n")
@@ -127,9 +124,6 @@ class CommitTests(unittest.TestCase):
 
     def test_no_scope_and_no_trusted_linter(self):
         self.stage("import os\n")
-        self.request("Checks: off\nCommit now")
-        self.assertEqual(self.pre(), {})
-        self.request()
         self.settings.write_text('{"projects":{}}')
         self.assertEqual(self.pre(), {})
         self.assertEqual(self.pre("git commit -a"), {})
@@ -173,18 +167,6 @@ class CommitTests(unittest.TestCase):
             self.binary.write_text("#!/bin/sh\n" + script + "\n")
             reason = self.denied(self.pre(), "environment")
             self.assertNotIn("private", reason)
-
-    def test_active_task_denial_is_paired_without_an_expected_return(self):
-        self.request("Checks: short\nMake a change")
-        self.stage("import os\n")
-        self.denied(self.pre(), "F401")
-        with closing(sqlite3.connect(self.data / "checks.sqlite3")) as db:
-            rows = db.execute("SELECT decision,returned FROM shell_calls").fetchall()
-            self.assertEqual(rows, [("deny", 0)])
-            state = json.loads(db.execute("SELECT state FROM tasks WHERE active=1").fetchone()[0])
-            self.assertIsNone(state["critic"])
-            self.assertIsNone(state["verifier"])
-            self.assertFalse(state["push"])
 
     def test_change_during_lint_requires_retry(self):
         self.stage("good = 1\n")
@@ -302,7 +284,7 @@ class CommitTests(unittest.TestCase):
     def test_arc_limits_large_inputs(self):
         index = self.arc_fixture()
         index.write_bytes(b"x" * 2048)
-        with patch.object(workflow.commit_lint, "MAX_ARC_BYTES", 1024):
+        with patch.object(checks.commit_lint, "MAX_ARC_BYTES", 1024):
             self.denied(self.pre("arc commit -m update"), "index")
         self.assertFalse(self.calls())
 
@@ -310,7 +292,6 @@ class CommitTests(unittest.TestCase):
         self.root = self.base / "arc-work"
         self.root.mkdir()
         self.configure()
-        self.request()
         arc = self.base / "arc"
         arc.write_text(
             "#!" + sys.executable + "\n"
